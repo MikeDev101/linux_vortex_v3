@@ -37,6 +37,13 @@ struct pvr_rt_mtile_info {
 /* Size of Renders Accumulation Array entry */
 #define RAA_ENTRY_SIZE sizeof(u32)
 
+/*
+ * The largest layer count of a render target: the texture array depth of these
+ * cores, which is also what userspace advertises. Every layer costs one u32 in
+ * each of two firmware objects (SRTC, RAA), and hwrt->max_rts is a u16.
+ */
+#define PVR_HWRT_MAX_LAYERS 2048
+
 static int
 hwrt_init_kernel_structure(struct pvr_file *pvr_file,
 			   struct drm_pvr_ioctl_create_hwrt_dataset_args *args,
@@ -44,6 +51,9 @@ hwrt_init_kernel_structure(struct pvr_file *pvr_file,
 {
 	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
 	int err;
+
+	if (!args->layers || args->layers > PVR_HWRT_MAX_LAYERS)
+		return -EINVAL;
 
 	hwrt->pvr_dev = pvr_dev;
 	hwrt->max_rts = args->layers;
