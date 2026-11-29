@@ -223,6 +223,15 @@ static irqreturn_t pvr_device_irq_thread_handler(int irq, void *data)
 		ret = IRQ_HANDLED;
 	}
 
+	/*
+	 * A KCCB command sent without a held PM reference may have made the
+	 * device idle only now: its pm_runtime_put() ran the idle check while
+	 * the command was still pending, and the PM core does not retry a
+	 * refused idle on its own.
+	 */
+	if (ret == IRQ_HANDLED)
+		pm_request_idle(drm_dev->dev);
+
 	if (pvr_dev->has_safety_events) {
 		while (pvr_device_safety_irq_pending(pvr_dev)) {
 			pvr_device_safety_irq_clear(pvr_dev);
