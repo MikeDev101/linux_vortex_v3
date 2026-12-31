@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Graphics chip, PowerVR GE8100: addresses and interrupt from the stock device tree. Both drivers are modules
+ * (kernel-patches/vortex-v3/gpu); without them the chip stays as the boot loader left it.
+ */
+/ {
+	gpupwr: gpu-power {
+		compatible = "vortex,mt6739-gpu-power";
+		reg = <0 0x10000000 0 0x1000>, <0 0x1020e000 0 0x1000>;
+		mediatek,spm = <&spm>;
+		mediatek,infracfg = <&infracfg>;
+		#clock-cells = <0>;
+		#power-domain-cells = <1>;
+	};
+
+	gpu@13000000 {
+		compatible = "img,img-rogue";
+		reg = <0 0x13000000 0 0x80000>;
+		interrupts = <0 226 8>;
+		clocks = <&gpupwr>;
+		clock-names = "core";
+		power-domains = <&gpupwr 0>, <&gpupwr 1>;
+		power-domain-names = "a", "b";
+	};
+};

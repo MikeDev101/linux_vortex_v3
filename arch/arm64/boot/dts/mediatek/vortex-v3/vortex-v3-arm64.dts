@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+/ {
+	model = "Vortex V3 AArch64 bring-up";
+	compatible = "vortex,v3", "mediatek,mt6739";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&sysirq>;
+
+	aliases {
+		serial0 = &uart0;
+	};
+
+	chosen {
+		stdout-path = "serial0:921600n8";
+		bootargs = "console=ttyS0,921600n8 earlycon loglevel=8 maxcpus=1 vortex.arm64_trial=1";
+	};
+
+	/* Limit the first boot to the low 192 MiB of the captured DRAM map. */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x0c000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		ram-console@44400000 {
+			reg = <0 0x44400000 0 0x00010000>;
+			no-map;
+		};
+
+		ramoops@44410000 {
+			compatible = "ramoops";
+			reg = <0 0x44410000 0 0x000e0000>;
+			record-size = <0x1000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x10000>;
+			no-map;
+		};
+
+		minidump@444f0000 {
+			reg = <0 0x444f0000 0 0x00010000>;
+			no-map;
+		};
+
+		secure-firmware@44600000 {
+			reg = <0 0x44600000 0 0x00040000>;
+			no-map;
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-0.2";
+		method = "smc";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 { device_type = "cpu"; compatible = "arm,cortex-a53"; reg = <0>; enable-method = "psci"; };
+		cpu@1 { device_type = "cpu"; compatible = "arm,cortex-a53"; reg = <1>; enable-method = "psci"; };
+		cpu@2 { device_type = "cpu"; compatible = "arm,cortex-a53"; reg = <2>; enable-method = "psci"; };
+		cpu@3 { device_type = "cpu"; compatible = "arm,cortex-a53"; reg = <3>; enable-method = "psci"; };
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&gic>;
+		interrupts = <1 13 8>, <1 14 8>, <1 11 8>, <1 10 8>;
+		clock-frequency = <13000000>;
+	};
+
+	clk26m: clock-26mhz {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <26000000>;
+	};
+
+	gic: interrupt-controller@c000000 {
+		compatible = "arm,gic-v3";
+		reg = <0 0x0c000000 0 0x00040000>, <0 0x0c080000 0 0x00200000>;
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		#address-cells = <2>;
+		#size-cells = <2>;
+		#redistributor-regions = <1>;
+		interrupt-parent = <&gic>;
+		interrupts = <1 9 4>;
+	};
+
+	sysirq: interrupt-controller@10200620 {
+		compatible = "mediatek,mt6739-sysirq", "mediatek,mt6577-sysirq";
+		reg = <0 0x10200620 0 0x20>;
+		interrupt-controller;
+		#interrupt-cells = <3>;
+		#address-cells = <0>;
+		interrupt-parent = <&gic>;
+	};
+
+	uart0: serial@11002000 {
+		compatible = "mediatek,mt6577-uart";
+		reg = <0 0x11002000 0 0x1000>;
+		interrupts = <0 91 8>;
+		clocks = <&clk26m>, <&clk26m>;
+		clock-names = "baud", "bus";
+	};
+};

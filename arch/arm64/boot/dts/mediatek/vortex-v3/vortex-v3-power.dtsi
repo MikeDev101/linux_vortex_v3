@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Processor sleep states and frequency. State numbers from the stock device tree (mcdi-cpu, mcdi-cluster), times from
+ * the stock driver's table (mcdi/mt6739/mtk_mcdi_state.c). The secure firmware and the power controller's firmware,
+ * both started by the boot loader, do the work.
+ */
+/ {
+	cpus {
+		idle-states {
+			entry-method = "psci";
+
+			CPU_OFF: cpu-off {
+				compatible = "arm,idle-state";
+				idle-state-name = "cpu-off";
+				arm,psci-suspend-param = <0x00010001>;
+				local-timer-stop;
+				entry-latency-us = <100>;
+				exit-latency-us = <300>;
+				min-residency-us = <4500>;
+			};
+
+			CLUSTER_OFF: cluster-off {
+				compatible = "arm,idle-state";
+				idle-state-name = "cluster-off";
+				arm,psci-suspend-param = <0x01010001>;
+				local-timer-stop;
+				entry-latency-us = <200>;
+				exit-latency-us = <600>;
+				min-residency-us = <6000>;
+			};
+		};
+
+		cpu@0 { cpu-idle-states = <&CPU_OFF &CLUSTER_OFF>; };
+		cpu@1 { cpu-idle-states = <&CPU_OFF &CLUSTER_OFF>; };
+		cpu@2 { cpu-idle-states = <&CPU_OFF &CLUSTER_OFF>; };
+		cpu@3 { cpu-idle-states = <&CPU_OFF &CLUSTER_OFF>; };
+	};
+
+	clk13m: clock-13mhz {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <13000000>;
+	};
+
+	/* The processors' own timers stop with them: this one wakes them. */
+	timer@10008000 {
+		compatible = "mediatek,mt6739-timer";
+		reg = <0 0x10008000 0 0x1000>;
+		interrupts = <0 166 8>;
+		clocks = <&clk13m>;
+	};
+
+	cpufreq@1000c000 {
+		compatible = "mediatek,mt6739-cpufreq";
+		reg = <0 0x1000c000 0 0x1000>, <0 0x1001b000 0 0x1000>, <0 0x10000000 0 0x1000>;
+		vproc-supply = <&vproc>;
+		vsram-supply = <&vsram_proc>;
+	};
+};
+
+&{/pmic-wrapper@1000d000/pmic/regulators} {
+	/* Ranges around what the boot loader sets (1.15 V and 1.25 V), so nothing is written at boot. */
+	vproc: buck-vproc {
+		regulator-name = "vproc";
+		regulator-min-microvolt = <950000>;
+		regulator-max-microvolt = <1306250>;
+		regulator-ramp-delay = <4500>;
+		regulator-always-on;
+	};
+	vsram_proc: ldo-vsram-proc {
+		regulator-name = "vsram_proc";
+		regulator-min-microvolt = <1150000>;
+		regulator-max-microvolt = <1312500>;
+		regulator-ramp-delay = <4500>;
+		regulator-always-on;
+	};
+};

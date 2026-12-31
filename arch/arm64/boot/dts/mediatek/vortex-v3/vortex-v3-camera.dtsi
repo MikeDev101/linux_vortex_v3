@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Rear camera: C2599 2 MP raw sensor on I2C bus 2 (stock id 2) at 0x36, 1-lane CSI-2 on CSI0.
+ * Pins, supplies and the power order are the stock phone's (docs/platform/vortex-v3/CAMERA-PLAN.md).
+ * The I2C block matches the MT2712 profile of i2c-mt65xx: v1 registers with the 0x6c/0x70 extensions, 33-bit
+ * AP DMA and no DMA handshake reset (the stock i2c-mtk.c only ever warm-resets the DMA).
+ *
+ * Only hardware descriptions live here; every driver that uses them is a module
+ * (clk-mt6739-camera, c2599 and the media core; kernel-patches/vortex-v3/camera). Until clk-mt6739-camera is loaded the I2C
+ * bus waits for its clock, so nothing camera-related runs at boot. The CSI receiver is not
+ * supported yet, so the sensor has no endpoint.
+ */
+
+&{/pmic-wrapper@1000d000/pmic/regulators} {
+	vcama: ldo-vcama {
+		regulator-name = "vcama";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+
+	vcamd: ldo-vcamd {
+		regulator-name = "vcamd";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
+
+	vcamio: ldo-vcamio18 {
+		regulator-name = "vcamio";
+	};
+};
+
+&pio {
+	camera_mclk_pins: camera-mclk-pins {
+		pins-mclk {
+			pinmux = <0x7e01>;	/* GPIO126 = CMMCLK0 */
+		};
+	};
+};
+
+/ {
+	/*
+	 * Camera clocks (drivers/clk/mediatek/clk-mt6739-camera.c): cell 0 is the I2C2 bus gate
+	 * (INFRA0 bit 13, from the 26 MHz crystal), cell 1 is CAMTG at 24 MHz for the sensor's MCLK.
+	 * The registers are shared with the boot clocks; the driver touches only these bits.
+	 */
+	camclk: camera-clocks {
+		compatible = "vortex,mt6739-camera-clocks";
+		reg = <0 0x10000000 0 0x1000>, <0 0x10001000 0 0x1000>;
+		reg-names = "top", "infra";
+		#clock-cells = <1>;
+	};
+
+	i2c2: i2c@11009000 {
+		compatible = "mediatek,mt6739-i2c", "mediatek,mt2712-i2c";
+		reg = <0 0x11009000 0 0x1000>, <0 0x11000200 0 0x80>;
+		interrupts = <0 86 8>;
+		clocks = <&camclk 0>, <&bootclks 10>;
+		clock-names = "main", "dma";
+		clock-div = <5>;
+		clock-frequency = <400000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		camera@36 {
+			compatible = "vortex,c2599";
+			reg = <0x36>;
+			clocks = <&camclk 1>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&camera_mclk_pins>;
+			dovdd-supply = <&vcamio>;
+			avdd-supply = <&vcama>;
+			dvdd-supply = <&vcamd>;
+			powerdown-gpios = <&pio 30 0>;	/* GPIO_ACTIVE_HIGH: high holds the sensor powered down */
+			reset-gpios = <&pio 29 1>;	/* GPIO_ACTIVE_LOW */
+			orientation = <1>;		/* back */
+		};
+	};
+};

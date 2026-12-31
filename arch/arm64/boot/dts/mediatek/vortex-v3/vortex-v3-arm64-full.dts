@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/include/ "vortex-v3-arm64.dts"
+
+/ {
+	chosen {
+		bootargs = "console=ttyS0,921600n8 earlycon loglevel=8 maxcpus=1 clk_ignore_unused regulator_ignore_unused fw_devlink=permissive vortex.arm64_sd=1";
+	};
+
+	bootclks: boot-clocks@10000000 {
+		compatible = "mediatek,mt6739-bringup-clocks";
+		reg = <0 0x10000000 0 0x1000>, <0 0x10001000 0 0x1000>;
+		reg-names = "top", "infra";
+		clocks = <&clk26m>;
+		clock-names = "xtal";
+		#clock-cells = <1>;
+	};
+
+	pio: pinctrl@10005000 {
+		compatible = "mediatek,mt6739-pinctrl";
+		reg = <0 0x10005000 0 0x1000>,
+		      <0 0x10002000 0 0x200>, <0 0x10002200 0 0x200>,
+		      <0 0x10002400 0 0x200>, <0 0x10002600 0 0x200>,
+		      <0 0x10002800 0 0x200>, <0 0x10002a00 0 0x200>,
+		      <0 0x10002c00 0 0x200>, <0 0x1000b000 0 0x1000>;
+		reg-names = "gpio", "iocfg_lt", "iocfg_lm", "iocfg_lb",
+			    "iocfg_bl", "iocfg_bm", "iocfg_rb", "iocfg_rt", "eint";
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&pio 0 0 168>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		#address-cells = <0>;
+		interrupts = <0 167 4>;
+
+		msdc1_pins: sd-pins {
+			clk {
+				pinmux = <0x4801>;
+				bias-pull-down = <102>;
+				drive-strength = <3>;
+			};
+			cmd-data {
+				pinmux = <0x4701 0x4901 0x4a01 0x4b01 0x4c01>;
+				bias-pull-up = <102>;
+				drive-strength = <3>;
+				input-enable;
+			};
+		};
+	};
+
+	pmic-wrapper@1000d000 {
+		compatible = "mediatek,mt6739-pwrap";
+		reg = <0 0x1000d000 0 0x1000>;
+		reg-names = "pwrap";
+		clocks = <&clk26m>, <&bootclks 0>;
+		clock-names = "spi", "wrap";
+
+		pmic {
+			compatible = "mediatek,mt6357";
+			interrupt-parent = <&pio>;
+			interrupts = <182 4>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+
+			regulators {
+				vmc: ldo-vmc {
+					regulator-name = "vmc";
+					regulator-min-microvolt = <3000000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-enable-ramp-delay = <44>;
+				};
+				vmch: ldo-vmch {
+					regulator-name = "vmch";
+					regulator-min-microvolt = <3000000>;
+					regulator-max-microvolt = <3000000>;
+					regulator-enable-ramp-delay = <44>;
+				};
+			};
+		};
+	};
+
+	mmc@11240000 {
+		compatible = "mediatek,mt6739-mmc";
+		reg = <0 0x11240000 0 0x10000>, <0 0x11c40000 0 0x10000>;
+		reg-names = "base", "top";
+		interrupts = <0 80 8>;
+		clocks = <&bootclks 2>, <&bootclks 1>;
+		clock-names = "source", "hclk";
+		pinctrl-names = "default", "state_uhs";
+		pinctrl-0 = <&msdc1_pins>;
+		pinctrl-1 = <&msdc1_pins>;
+		vmmc-supply = <&vmch>;
+		vqmmc-supply = <&vmc>;
+		bus-width = <4>;
+		max-frequency = <26000000>;
+		no-mmc;
+		no-sdio;
+		no-1-8-v;
+		non-removable;
+	};
+};
+
+&{/reserved-memory/ramoops@44410000} {
+	/*
+	 * The stock kernel splits this span into a kernel console and an
+	 * LK console. Start at the stock kernel console so it can collect
+	 * the early trace after restoring the stock kernel.
+	 */
+	console-size = <0x80000>;
+};

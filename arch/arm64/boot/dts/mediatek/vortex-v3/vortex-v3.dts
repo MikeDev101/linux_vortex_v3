@@ -1,0 +1,575 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/include/ "vortex-v3-arm64-full.dts"
+
+/ {
+	model = "Vortex V3 AArch64 eMMC bring-up";
+
+	chosen {
+		bootargs = "console=ttyS0,921600n8 console=tty0 earlycon loglevel=4 fbcon=map:0 fbcon=nodefer fbcon=font:6x10 fbcon=logo-count:-1 clk_ignore_unused regulator_ignore_unused fw_devlink=permissive initramfs_async=0 vortex.arm64_emmc=1 mem_sleep_default=s2idle cpuidle_psci.start_disabled=1 vortex_ccci.lk_info=0x9fff0000,0xac0,20,3";
+	};
+
+	/* Reconciled usable 2 GiB RAM map from vendor 4.14 /proc/iomem */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x80000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		consys_mem: consys-reserve-memory@7f000000 {
+			compatible = "mediatek,consys-reserve-memory";
+			reg = <0 0x7f000000 0 0x200000>;
+			no-map;
+		};
+	};
+
+	consys: consys@18070000 {
+		compatible = "mediatek,mt6739-consys", "mediatek,mt6755-consys";
+		reg = <0 0x18070000 0 0x0200>,
+		      <0 0x10007000 0 0x0100>,
+		      <0 0x10000000 0 0x2000>,
+		      <0 0x10006000 0 0x1000>;
+		interrupts = <0 233 8>, <0 235 2>;
+		memory-region = <&consys_mem>;
+		vcn18-supply = <&vcn18>;
+		vcn28-supply = <&vcn28>;
+		vcn33-supply = <&vcn33_wifi>;
+		vcn33-bt-supply = <&vcn33_bt>;
+		status = "okay";
+	};
+
+	wifi: wifi@180f0000 {
+		compatible = "mediatek,wifi";
+		reg = <0 0x180f0000 0 0x5c>;
+		interrupts = <0 234 8>;
+		clocks = <&bootclks 10>;
+		clock-names = "wifi-dma";
+		status = "okay";
+	};
+
+	btif: btif@1100c000 {
+		compatible = "mediatek,btif";
+		reg = <0 0x1100c000 0 0x1000>,
+		      <0 0x11000600 0 0x80>,
+		      <0 0x11000680 0 0x80>;
+		interrupts = <0 112 8>, <0 108 8>, <0 109 8>;
+		clocks = <&bootclks 9>, <&bootclks 10>;
+		clock-names = "btifc", "apdmac";
+		status = "okay";
+	};
+
+	ap_dma_btif_tx: ap_dma_btif_tx@11000600 {
+		compatible = "mediatek,ap_dma_btif_tx";
+		reg = <0 0x11000600 0 0x80>;
+		interrupts = <0 108 8>;
+		clocks = <&bootclks 10>;
+		clock-names = "apdmac";
+		status = "okay";
+	};
+
+	ap_dma_btif_rx: ap_dma_btif_rx@11000680 {
+		compatible = "mediatek,ap_dma_btif_rx";
+		reg = <0 0x11000680 0 0x80>;
+		interrupts = <0 109 8>;
+		clocks = <&bootclks 10>;
+		clock-names = "apdmac";
+		status = "okay";
+	};
+
+	aliases {
+		mmc0 = &mmc0;
+	};
+
+	mmc0: mmc@11230000 {
+		compatible = "mediatek,mt6739-mmc";
+		reg = <0 0x11230000 0 0x10000>, <0 0x11cd0000 0 0x10000>;
+		reg-names = "base", "top";
+		interrupts = <0 79 8>;
+		clocks = <&bootclks 4>, <&bootclks 3>;
+		clock-names = "source", "hclk";
+		pinctrl-names = "default", "state_uhs";
+		pinctrl-0 = <&msdc0_pins>;
+		pinctrl-1 = <&msdc0_pins>;
+		vmmc-supply = <&vemc>;
+		vqmmc-supply = <&vio18>;
+		bus-width = <8>;
+		max-frequency = <52000000>;
+		cap-mmc-highspeed;
+		mmc-ddr-1_8v;
+		no-sd;
+		no-sdio;
+		non-removable;
+		status = "okay";
+	};
+
+	u2phy: t-phy {
+		compatible = "mediatek,mt2701-tphy", "mediatek,generic-tphy-v1";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		status = "okay";
+
+		u2port0: usb-phy@11cc0800 {
+			reg = <0 0x11cc0800 0 0x700>;
+			mediatek,eye-src = <4>;
+			clocks = <&clk26m>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+			status = "okay";
+		};
+	};
+
+	usb0: usb@11200000 {
+		compatible = "mediatek,mtk-musb";
+		reg = <0 0x11200000 0 0x10000>;
+		interrupts = <0 73 8>;
+		interrupt-names = "mc";
+		phys = <&u2port0 3>;
+		dr_mode = "peripheral";
+		clocks = <&bootclks 5>, <&clk26m>, <&clk26m>;
+		clock-names = "main", "mcu", "univpll";
+		status = "okay";
+	};
+};
+
+&pio {
+	msdc0_pins: emmc-pins {
+		clk {
+			pinmux = <0x2801>;
+			bias-pull-down = <102>;
+			drive-strength = <4>;
+		};
+		dsl {
+			pinmux = <0x2701>;
+			bias-pull-down = <102>;
+			drive-strength = <4>;
+		};
+		cmd-data {
+			pinmux = <0x2601 0x2901 0x2a01 0x2b01 0x2c01 0x2d01 0x2e01 0x2f01 0x3001>;
+			bias-pull-up = <102>;
+			drive-strength = <4>;
+			input-enable;
+		};
+		rstb {
+			pinmux = <0x3101>;
+			bias-pull-up = <102>;
+			drive-strength = <4>;
+		};
+	};
+	aud_mtkaif_pins: aud-mtkaif-pins {
+		pins-mtkaif {
+			pinmux = <0x3e01 0x3f01 0x4001 0x4101 0x4201 0x4301 0x4401>;
+		};
+	};
+};
+
+&{/pmic-wrapper@1000d000/pmic/regulators} {
+	vaud28: ldo-vaud28 {
+		regulator-name = "vaud28";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-always-on;
+	};
+	vemc: ldo-vemc {
+		regulator-name = "vemc";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-always-on;
+	};
+
+	vio18: ldo-vio18 {
+		regulator-name = "vio18";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+	};
+
+	vcn18: ldo-vcn18 {
+		regulator-name = "vcn18";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
+
+	vcn28: ldo-vcn28 {
+		regulator-name = "vcn28";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+
+	/* One LDO on one pin (VCN33): vcn33-bt and vcn33-wifi are its two enable bits. */
+	vcn33_bt: ldo-vcn33-bt {
+		regulator-name = "vcn33-bt";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3500000>;
+	};
+
+	vcn33_wifi: ldo-vcn33-wifi {
+		regulator-name = "vcn33-wifi";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3500000>;
+	};
+
+	vusb33: ldo-vusb33 {
+		regulator-name = "vusb33";
+		regulator-min-microvolt = <3100000>;
+		regulator-max-microvolt = <3100000>;
+		regulator-always-on;
+	};
+};
+
+&{/reserved-memory} {
+	carveout-77c00000@77c00000 {
+		reg = <0 0x77c00000 0 0x00200000>;
+		no-map;
+	};
+	carveout-77ec0000@77ec0000 {
+		reg = <0 0x77ec0000 0 0x00140000>;
+		no-map;
+	};
+	carveout-bfe00000@bfe00000 {
+		reg = <0 0xbfe00000 0 0x00040000>;
+		no-map;
+	};
+};
+
+&{/reserved-memory/ramoops@44410000} {
+	console-size = <0x40000>;
+};
+
+/ {
+	/* the vibration motor as an LED with the transient trigger: activate, duration and state, as stock's vibrator */
+	vibrator {
+		compatible = "regulator-led";
+		label = "vibrator";
+		vled-supply = <&mt6357_vibr>;
+		linux,default-trigger = "transient";
+	};
+
+	watchdog@10007000 {
+		compatible = "vortex,v3-watchdog", "mediatek,mt6589-wdt";
+		reg = <0 0x10007000 0 0x1000>;
+		timeout-sec = <30>;
+		status = "okay";
+	};
+};
+
+&{/pmic-wrapper@1000d000/pmic} {
+	/* the keypad light: ISINK1, as stock's keyboard-backlight (led_mode 3, data 2) */
+	led {
+		compatible = "mediatek,mt6357-led";
+		label = "button-backlight";
+	};
+
+	regulators {
+		/* the vibration motor; stock's vibrator@0 drives this LDO (vib_vol 0x0b); 2.8 V as the boot loader leaves it */
+		mt6357_vibr: ldo-vibr {
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
+		};
+	};
+
+	keys {
+		compatible = "mediatek,mt6357-keys";
+
+		power {
+			linux,keycodes = <194>;
+		};
+	};
+};
+
+/ {
+	keypad@10010000 {
+		compatible = "mediatek,mt6739-keypad";
+		keypad,num-rows = <5>;
+		keypad,num-columns = <6>;
+		linux,keymap = <
+			0x000000b7
+			0x00010005
+			0x000200b9
+			0x00030006
+			0x00040007
+			0x00050073
+			0x010000e5
+			0x010100e3
+			0x010200b8
+			0x0103000b
+			0x0104020b
+			0x0200006a
+			0x02010002
+			0x0202009e
+			0x02030003
+			0x02040004
+			0x03000069
+			0x03010008
+			0x03020067
+			0x03030009
+			0x0304000a
+			0x030500e6
+			0x04000072
+			0x040100e7
+			0x0402001c
+			0x0403006c
+			0x040500d4
+		>;
+		reg = <0 0x10010000 0 0x1000>;
+		interrupts = <0 176 2>;
+		status = "okay";
+	};
+};
+
+/ {
+	spi0: spi@1100a000 {
+		compatible = "mediatek,mt6739-spi";
+		reg = <0 0x1100a000 0 0x1000>;
+		interrupts = <0 118 8>;
+
+		clocks = <&clk26m>, <&clk26m>, <&bootclks 6>;
+		clock-names = "parent-clk", "sel-clk", "spi-clk";
+
+		mediatek,pad-select = <0>;
+		num-cs = <1>;
+
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		status = "okay";
+	};
+};
+
+&pio {
+	outer_lcd_spi_pins: outer-lcd-spi-pins {
+		pins {
+			pinmux = <0x1f01 0x2001 0x2201>;
+		};
+	};
+};
+
+/ {
+	outer_lcd_backlight: outer-lcd-backlight {
+		compatible = "gpio-backlight";
+		gpios = <&pio 124 0>;
+	};
+};
+
+&spi0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&outer_lcd_spi_pins>;
+
+	display@0 {
+		compatible = "vortex,v3-outer-lcd", "panel-mipi-dbi-spi";
+		reg = <0>;
+		spi-max-frequency = <13000000>;	/* the controller divides 26 MHz by an even number: 1600000 gave 1.44 MHz */
+
+		dc-gpios = <&pio 33 0>;
+		reset-gpios = <&pio 36 0>;
+
+		write-only;
+		backlight = <&outer_lcd_backlight>;
+		width-mm = <25>;
+		height-mm = <25>;
+
+
+		panel-timing {
+			hactive = <128>;
+			vactive = <128>;
+			hback-porch = <0>;
+			vback-porch = <0>;
+			hfront-porch = <0>;
+			vfront-porch = <0>;
+			hsync-len = <0>;
+			vsync-len = <0>;
+			clock-frequency = <0>;
+		};
+	};
+};
+
+/ {
+	display-dma@1400b000 {
+		compatible = "vortex,v3-display-dma-trial";
+		backlight = <&inner_lcd_backlight>;
+		reg = <0x0 0x1400b000 0x0 0x1000>,
+		<0x0 0x14000000 0x0 0x1000>,
+		<0x0 0x14003000 0x0 0x1000>,
+		<0x0 0x14001000 0x0 0x1000>,
+		<0x0 0x14013000 0x0 0x1000>;
+	reg-names = "rdma", "mmsys", "larb",
+		    "mutex", "dbi";
+		status = "okay";
+
+		interrupts = <0 202 8>;
+	};
+};
+
+&pio {
+	vortex_lid_pins: vortex-lid-pins {
+		pins {
+			pinmux = <0x0500>;
+			input-enable;
+		};
+	};
+};
+
+/ {
+	vortex-lid-switch {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&vortex_lid_pins>;
+
+		lid {
+			label = "Lid Switch";
+			linux,input-type = <5>;
+			linux,code = <0>;
+			gpios = <&pio 5 1>;
+			debounce-interval = <20>;
+		};
+	};
+};
+
+/ {
+	inner_lcd_backlight: inner-lcd-backlight {
+		compatible = "vortex,v3-inner-backlight";
+		gpios = <&pio 85 0>;
+	};
+};
+
+&{/pmic-wrapper@1000d000/pmic} {
+	rtc {
+		compatible = "mediatek,mt6357-rtc";
+	};
+};
+
+&{/pmic-wrapper@1000d000} {
+	vortex,pmic-poweroff;
+};
+
+/*
+ * Firmware-owned memory recovered from the stock runtime DT.
+ * Keep unavailable to Linux until the firmware ownership and
+ * EMI protection configuration are fully understood.
+ */
+&{/reserved-memory} {
+	modem-memory@66000000 {
+		reg = <0 0x66000000 0 0x10000000>;
+		no-map;
+	};
+
+	md1_smem_c: modem-shared-cacheable@76000000 {
+		reg = <0 0x76000000 0 0x00c00000>;
+		no-map;
+	};
+
+	md1_smem_nc: modem-shared-noncacheable@62000000 {
+		reg = <0 0x62000000 0 0x00100000>;
+		no-map;
+	};
+
+	ccci-tag-memory@9fff0000 {
+		reg = <0 0x9fff0000 0 0x00010000>;
+		no-map;
+	};
+
+	bootloader-log@7ffbf000 {
+		reg = <0 0x7ffbf000 0 0x00040000>;
+		no-map;
+	};
+
+	emi-reserved@7ffff000 {
+		reg = <0 0x7ffff000 0 0x00001000>;
+		no-map;
+	};
+};
+
+
+&{/pmic-wrapper@1000d000/pmic} {
+	pmic_auxadc: auxadc {
+		compatible = "mediatek,mt6357-auxadc";
+		#io-channel-cells = <1>;
+		status = "okay";
+	};
+	mt6357_sound: mt6357-sound {
+		compatible = "mediatek,mt6357-sound";
+		vaud28-supply = <&vaud28>;
+		status = "okay";
+	};
+};
+
+&{/pmic-wrapper@1000d000/pmic} {
+	battery {
+		compatible = "mediatek,mt6357-battery";
+		vortex,charger-config-diagnostic;
+		io-channels = <&pmic_auxadc 0>,
+			      <&pmic_auxadc 1>,
+			      <&pmic_auxadc 2>,
+			      <&pmic_auxadc 3>;
+		io-channel-names = "batadc", "isense", "vcdt", "bat-temp";
+		status = "okay";
+	};
+};
+
+&{/} {
+	audio@11220000 {
+		compatible = "mediatek,mt6739-vortex-audio";
+		reg = <0x0 0x11220000 0x0 0x1000>;
+		interrupts = <0 153 8>;
+		clocks = <&bootclks 7>, <&bootclks 8>;
+		clock-names = "infra_audio", "audio_26m";
+		pinctrl-names = "default";
+		pinctrl-0 = <&aud_mtkaif_pins>;
+		extamp-gpios = <&pio 24 0>;
+		status = "okay";
+	};
+};
+
+/*
+ * Modem (MD1), for native CONFIG_VORTEX_CCCI or the rapid-test LKM. Registers and
+ * interrupts match stock mdcldma; memory is reserved above. The native driver
+ * binds at boot with autostart off; RAM-backed FS/RPC services precede startup.
+ */
+&{/pmic-wrapper@1000d000/pmic/regulators} {
+	/* A range, not the one voltage in use (0.8 V, set by the driver): a single value would be written at boot. */
+	vmodem: buck-vmodem {
+		regulator-name = "vmodem";
+		regulator-min-microvolt = <500000>;
+		regulator-max-microvolt = <1193750>;
+		regulator-ramp-delay = <6250>;
+		regulator-enable-ramp-delay = <220>;
+	};
+};
+
+/ {
+	topckgen: syscon@10000000 {
+		compatible = "vortex,v3-topckgen", "syscon";
+		reg = <0 0x10000000 0 0x1000>;
+	};
+
+	infracfg: syscon@10001000 {
+		compatible = "vortex,v3-infracfg", "syscon";
+		reg = <0 0x10001000 0 0x1000>;
+	};
+
+	spm: syscon@10006000 {
+		compatible = "vortex,v3-spm", "syscon";
+		reg = <0 0x10006000 0 0x1000>;
+	};
+
+	modem@10014000 {
+		compatible = "vortex,mt6739-ccci";
+		reg = <0 0x10014000 0 0x1000>, <0 0x1021b000 0 0x1000>,
+		      <0 0x10209000 0 0x1000>, <0 0x1020a000 0 0x1000>;
+		reg-names = "cldma-ao", "cldma-pdn", "ap-ccif", "md-ccif";
+		interrupts = <0 165 4>, <0 148 8>, <0 149 8>, <0 227 2>;
+		interrupt-names = "cldma", "ccif0", "ccif1", "mdwdt";
+		memory-region = <&md1_smem_nc>, <&md1_smem_c>;
+		mediatek,infracfg = <&infracfg>;
+		mediatek,spm = <&spm>;
+		mediatek,topckgen = <&topckgen>;
+		vmodem-supply = <&vmodem>;
+	};
+};
+
+/include/ "vortex-v3-camera.dtsi"
+/include/ "vortex-v3-power.dtsi"
+/include/ "vortex-v3-gpu.dtsi"
