@@ -576,6 +576,11 @@ static void __init psci_init_system_suspend(void)
 	if (!IS_ENABLED(CONFIG_SUSPEND))
 		return;
 
+	if (of_machine_is_compatible("vortex,v3")) {
+		pr_info("Vortex V3: restricting system suspend to s2idle\n");
+		return;
+	}
+
 	ret = psci_features(PSCI_FN_NATIVE(1_0, SYSTEM_SUSPEND));
 
 	if (ret != PSCI_RET_NOT_SUPPORTED)
