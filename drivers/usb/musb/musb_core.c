@@ -2358,6 +2358,7 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 	 * isp1504, non-OTG, etc) mostly hooking up through ULPI.
 	 */
 	status = musb_platform_init(musb);
+		pr_info("V3USB: musb_platform_init=%d\n", status);
 	if (status < 0)
 		goto fail1;
 
@@ -2538,6 +2539,7 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 		break;
 	case MUSB_PERIPHERAL:
 		status = musb_gadget_setup(musb);
+		pr_info("V3USB: musb_gadget_setup=%d\n", status);
 		if (status < 0)
 			goto fail3;
 		status = musb_platform_set_mode(musb, MUSB_PERIPHERAL);
@@ -2547,6 +2549,7 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
 		if (status < 0)
 			goto fail3;
 		status = musb_gadget_setup(musb);
+		pr_info("V3USB: musb_gadget_setup=%d\n", status);
 		if (status) {
 			musb_host_cleanup(musb);
 			goto fail3;
@@ -2618,6 +2621,7 @@ static int musb_probe(struct platform_device *pdev)
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
+	pr_info("V3USB: core probe entered\n");
 	return musb_init_controller(dev, irq, base);
 }
 
@@ -2814,6 +2818,31 @@ static int musb_suspend(struct device *dev)
 		return ret;
 	}
 
+	/*
+	 * Platforms requiring a fresh USB session after system sleep
+	 * must disconnect before controller context is saved.
+	 */
+	if ((musb->ops->quirks & MUSB_G_RECONNECT_ON_RESUME) &&
+	    musb->port_mode == MUSB_PERIPHERAL) {
+		if (musb->ops->set_vbus_draw)
+			musb->ops->set_vbus_draw(musb, 0);
+
+		musb->pm_gadget_deactivated = false;
+
+		if (musb->gadget_driver && !musb->g.deactivated) {
+			ret = usb_gadget_deactivate(&musb->g);
+			if (ret) {
+				pm_runtime_put_autosuspend(dev);
+				return ret;
+			}
+
+			musb->pm_gadget_deactivated = true;
+			flush_delayed_work(&musb->gadget_work);
+
+			dev_info(dev, "USB gadget disconnected for system suspend\n");
+		}
+	}
+
 	musb_platform_disable(musb);
 	musb_disable_interrupts(musb);
 
@@ -2840,6 +2869,9 @@ static int musb_suspend(struct device *dev)
 	}
 
 	musb_save_context(musb);
+
+	if (musb->pm_gadget_deactivated)
+		musb->context.power &= ~MUSB_POWER_SOFTCONN;
 
 	spin_unlock_irqrestore(&musb->lock, flags);
 	return 0;
@@ -2886,6 +2918,19 @@ static int musb_resume(struct device *dev)
 		dev_err(musb->controller, "resume work failed with %i\n",
 			error);
 	spin_unlock_irqrestore(&musb->lock, flags);
+
+	if (musb->pm_gadget_deactivated) {
+		musb->pm_gadget_deactivated = false;
+
+		error = usb_gadget_activate(&musb->g);
+		if (error)
+			dev_err(dev, "USB gadget reactivation failed: %d\n",
+				error);
+		else {
+			flush_delayed_work(&musb->gadget_work);
+			dev_info(dev, "USB gadget reactivated after system resume\n");
+		}
+	}
 
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);

@@ -14,6 +14,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/usb/role.h>
+#include <linux/power/mt6357-charger.h>
 #include <linux/usb/usb_phy_generic.h>
 #include "musb_core.h"
 #include "musb_dma.h"
@@ -258,6 +259,7 @@ static int mtk_musb_init(struct musb *musb)
 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
 	int ret;
 
+	dev_info(dev, "V3USB: init entered\n");
 	glue->musb = musb;
 	musb->phy = glue->phy;
 	musb->xceiv = glue->xceiv;
@@ -275,10 +277,12 @@ static int mtk_musb_init(struct musb *musb)
 	}
 
 	ret = phy_init(glue->phy);
+	dev_info(dev, "V3USB: phy_init=%d\n", ret);
 	if (ret)
 		goto err_phy_init;
 
 	ret = phy_power_on(glue->phy);
+	dev_info(dev, "V3USB: phy_power_on=%d\n", ret);
 	if (ret)
 		goto err_phy_power_on;
 
@@ -346,8 +350,21 @@ static int mtk_musb_exit(struct musb *musb)
 	return 0;
 }
 
+static void mtk_musb_set_vbus_draw(struct musb *musb,
+				  unsigned int ma)
+{
+	/*
+	 * Small default/suspend budgets and disconnect requests
+	 * must never constitute configured charging authorization.
+	 */
+	mt6357_usb_set_budget(ma,
+		musb->port_mode == MUSB_PERIPHERAL &&
+		musb->g.state == USB_STATE_CONFIGURED &&
+		ma > 100 && ma <= 500);
+}
+
 static const struct musb_platform_ops mtk_musb_ops = {
-	.quirks = MUSB_DMA_INVENTRA,
+	.quirks = MUSB_DMA_INVENTRA | MUSB_G_RECONNECT_ON_RESUME,
 	.init = mtk_musb_init,
 	.get_toggle = mtk_musb_get_toggle,
 	.set_toggle = mtk_musb_set_toggle,
@@ -360,6 +377,7 @@ static const struct musb_platform_ops mtk_musb_ops = {
 	.clearw = mtk_musb_clearw,
 	.busctl_offset = mtk_musb_busctl_offset,
 	.set_mode = mtk_musb_set_mode,
+	.set_vbus_draw = mtk_musb_set_vbus_draw,
 };
 
 #define MTK_MUSB_MAX_EP_NUM	8
@@ -485,6 +503,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
 	pinfo.fwnode = of_fwnode_handle(np);
 	pinfo.of_node_reused = true;
 
+	dev_info(dev, "V3USB: registering child\n");
 	glue->musb_pdev = platform_device_register_full(&pinfo);
 	if (IS_ERR(glue->musb_pdev)) {
 		ret = PTR_ERR(glue->musb_pdev);

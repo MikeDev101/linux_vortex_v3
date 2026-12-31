@@ -1629,6 +1629,9 @@ static int musb_gadget_vbus_draw(struct usb_gadget *gadget, unsigned mA)
 {
 	struct musb	*musb = gadget_to_musb(gadget);
 
+	if (musb->ops->set_vbus_draw)
+		musb->ops->set_vbus_draw(musb, mA);
+
 	return usb_phy_set_power(musb->xceiv, mA);
 }
 
@@ -1652,6 +1655,9 @@ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
 	unsigned long	flags;
 
 	is_on = !!is_on;
+
+	if (!is_on && musb->ops->set_vbus_draw)
+		musb->ops->set_vbus_draw(musb, 0);
 
 	/* NOTE: this assumes we are sensing vbus; we'd rather
 	 * not pullup unless the B-session is active.
@@ -1955,6 +1961,9 @@ void musb_g_suspend(struct musb *musb)
 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
 	musb_dbg(musb, "musb_g_suspend: devctl %02x", devctl);
 
+	if (musb->ops->set_vbus_draw)
+		musb->ops->set_vbus_draw(musb, 0);
+
 	switch (musb_get_state(musb)) {
 	case OTG_STATE_B_IDLE:
 		if ((devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS)
@@ -2044,6 +2053,9 @@ __acquires(musb->lock)
 				? musb->gadget_driver->driver.name
 				: NULL
 			);
+
+	if (musb->ops->set_vbus_draw)
+		musb->ops->set_vbus_draw(musb, 0);
 
 	/* report reset, if we didn't already (flushing EP state) */
 	if (musb->gadget_driver && musb->g.speed != USB_SPEED_UNKNOWN) {
