@@ -253,6 +253,60 @@ static int vortex_dbi_window(void __iomem *dbi)
 	return 0;
 }
 
+/*
+ * How the pixels of a frame are sent; commands always use the boot loader's settings. Writable while running, for
+ * finding the panel's limits: a wrong value gives a wrong picture until the next frame with a right one.
+ */
+#define DBI_PIX_CON_BASE	0x0000080a
+#define DBI_TIMING_BASE		0x00117700
+#define DBI_ROICON_BASE		0x00000010
+#define DBI_PIX_2PIN		BIT(4)		/* with 2PIN_SIZE 2: 16 bits on two pins */
+#define DBI_ROICON_16BIT	BIT(6)
+#define DBI_SCNF_BASE		0x11000048
+
+/* chip select stays low through a frame: 24.7 ms instead of 30 */
+static unsigned int link_pixels = DBI_PIX_CON_BASE | BIT(7);
+module_param(link_pixels, uint, 0644);
+MODULE_PARM_DESC(link_pixels, "DBI pixel format; bit 7: chip select stays low");
+
+static unsigned int link_timing = 0x00007700;
+module_param(link_timing, uint, 0644);
+MODULE_PARM_DESC(link_timing, "DBI serial timing; bits 16-23: pauses around each transfer");
+
+static unsigned int link_format = DBI_ROICON_BASE;
+module_param(link_format, uint, 0644);
+MODULE_PARM_DESC(link_format, "DBI picture format; bits 6-7: 8 or 16 bits per transfer");
+
+static unsigned int link_config = DBI_SCNF_BASE;
+module_param(link_config, uint, 0644);
+MODULE_PARM_DESC(link_config, "DBI serial configuration; bits 0-2: word size");
+
+static bool link_two_lanes = true;
+module_param(link_two_lanes, bool, 0644);
+MODULE_PARM_DESC(link_two_lanes, "send pixels on two data pins");
+
+static bool link_lanes_now;
+
+/* The panel's SPI2EN, sent when the setting changes. */
+static int vortex_panel_lanes(void __iomem *dbi)
+{
+	bool want = READ_ONCE(link_two_lanes);
+	int ret;
+
+	if (link_lanes_now == want)
+		return 0;
+
+	ret = vortex_dbi_byte(dbi, DBI_CMD, 0xe7);
+	if (!ret)
+		ret = vortex_dbi_byte(dbi, DBI_DATA, want ? 0x10 : 0x00);
+	if (!ret)
+		ret = vortex_dbi_wait(dbi);
+	if (!ret)
+		link_lanes_now = want;
+
+	return ret;
+}
+
 static int vortex_rdma_first_frame(struct device *dev,
 				   void __iomem *rdma,
 				   void __iomem *dbi,
@@ -334,18 +388,31 @@ static int vortex_rdma_first_frame(struct device *dev,
 	/* Verified single-pin DBI hardware pixel format. */
 	writel(0, dbi + DBI_INTEN);
 	writel(0, dbi + DBI_PATTERN);
-	writel(0x0000080a, dbi + DBI_PIX_CON);
-	writel(0x00000010, dbi + DBI_ROICON);
-	writel(0x11000048, dbi + DBI_SCNF);
+	writel(DBI_PIX_CON_BASE, dbi + DBI_PIX_CON);
+	writel(DBI_ROICON_BASE, dbi + DBI_ROICON);
+	writel(DBI_SCNF_BASE, dbi + DBI_SCNF);
 	writel(0x80, dbi + DBI_ROI_CADD);
 	writel(0x90, dbi + DBI_ROI_DADD);
 
 	writel((V3_HEIGHT << 16) | V3_WIDTH,
 	       dbi + DBI_ROI_SIZE);
 
-	ret = vortex_dbi_window(dbi);
+	ret = vortex_panel_lanes(dbi);
 	if (ret)
 		return ret;
+
+	ret = vortex_dbi_window(dbi);
+	if (!ret)
+		ret = vortex_dbi_wait(dbi);
+	if (ret)
+		return ret;
+
+	writel(READ_ONCE(link_timing), dbi + DBI_TIMING);
+	writel(READ_ONCE(link_config), dbi + DBI_SCNF);
+	writel(READ_ONCE(link_pixels) | (link_lanes_now ? DBI_PIX_2PIN : 0),
+	       dbi + DBI_PIX_CON);
+	writel(READ_ONCE(link_format) | (link_lanes_now ? DBI_ROICON_16BIT : 0),
+	       dbi + DBI_ROICON);
 
 	dev_dbg(dev,
 		 "V3DMA: prepared GLOBAL=%08x MEM=%08x ADDR=%08x PITCH=%08x\n",
@@ -467,6 +534,10 @@ static int vortex_rdma_first_frame(struct device *dev,
 	}
 
 	writel(0, dbi + DBI_START);
+	writel(DBI_PIX_CON_BASE, dbi + DBI_PIX_CON);
+	writel(DBI_ROICON_BASE, dbi + DBI_ROICON);
+	writel(DBI_SCNF_BASE, dbi + DBI_SCNF);
+	writel(DBI_TIMING_BASE, dbi + DBI_TIMING);
 
 	return ret;
 }
