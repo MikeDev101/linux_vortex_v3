@@ -3,6 +3,8 @@
  * Copyright (c) 2014 MediaTek Inc.
  * Author: Flora Fu, MediaTek
  */
+#include <linux/reboot.h>
+#include <linux/delay.h>
 #include <linux/clk.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -567,6 +569,12 @@ static const int mt2701_regs[] = {
 	[PWRAP_ADC_RDY_ADDR] =		0x14c,
 	[PWRAP_ADC_RDATA_ADDR1] =	0x150,
 	[PWRAP_ADC_RDATA_ADDR2] =	0x154,
+};
+
+static const int mt6739_regs[] = {
+	[PWRAP_WACS2_CMD] =	0xC20,
+	[PWRAP_WACS2_RDATA] =	0xC24,
+	[PWRAP_WACS2_VLDCLR] =	0xC28,
 };
 
 static const int mt6765_regs[] = {
@@ -1314,6 +1322,7 @@ enum pmic_type {
 
 enum pwrap_type {
 	PWRAP_MT2701,
+	PWRAP_MT6739,
 	PWRAP_MT6765,
 	PWRAP_MT6779,
 	PWRAP_MT6795,
@@ -1834,6 +1843,9 @@ static int pwrap_init_cipher(struct pmic_wrapper *wrp)
 	pwrap_writel(wrp, 0x2, PWRAP_CIPHER_IV_SEL);
 
 	switch (wrp->master->type) {
+	case PWRAP_MT6739:
+		/* MT6739 requires firmware-initialized communication. */
+		return -EOPNOTSUPP;
 	case PWRAP_MT8135:
 		pwrap_writel(wrp, 1, PWRAP_CIPHER_LOAD);
 		pwrap_writel(wrp, 1, PWRAP_CIPHER_START);
@@ -2277,6 +2289,12 @@ static const struct pmic_wrapper_type pwrap_mt2701 = {
 	.init_soc_specific = pwrap_mt2701_init_soc_specific,
 };
 
+/* Preserve firmware-initialized WACS2 communication. */
+static const struct pmic_wrapper_type pwrap_mt6739 = {
+	.regs = mt6739_regs,
+	.type = PWRAP_MT6739,
+};
+
 static const struct pmic_wrapper_type pwrap_mt6765 = {
 	.regs = mt6765_regs,
 	.type = PWRAP_MT6765,
@@ -2446,6 +2464,7 @@ static const struct pmic_wrapper_type pwrap_mt8186 = {
 
 static const struct of_device_id of_pwrap_match_tbl[] = {
 	{ .compatible = "mediatek,mt2701-pwrap", .data = &pwrap_mt2701 },
+	{ .compatible = "mediatek,mt6739-pwrap", .data = &pwrap_mt6739 },
 	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
 	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
 	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
@@ -2462,6 +2481,90 @@ static const struct of_device_id of_pwrap_match_tbl[] = {
 	{ /* sentinel */ }
 };
 MODULE_DEVICE_TABLE(of, of_pwrap_match_tbl);
+
+
+#define VORTEX_MT6357_PPCCTL0	0x0a08
+#define VORTEX_MT6357_PWRHOLD	BIT(0)
+
+/*
+ * Final system poweroff runs with interrupts disabled.
+ * Do not use the normal sleeping PMIC regmap operations here.
+ */
+static int vortex_pwrap_wait_atomic(struct pmic_wrapper *wrp, u32 state)
+{
+	u32 val;
+
+	return read_poll_timeout_atomic(pwrap_readl, val,
+			PWRAP_GET_WACS_FSM(val) == state,
+			1, 10000, false, wrp, PWRAP_WACS2_RDATA);
+}
+
+static int vortex_pwrap_read_atomic(struct pmic_wrapper *wrp,
+				   u32 addr, u32 *data)
+{
+	int ret;
+
+	ret = vortex_pwrap_wait_atomic(wrp, PWRAP_WACS_FSM_IDLE);
+	if (ret)
+		return ret;
+
+	pwrap_writel(wrp, (addr >> 1) << 16, PWRAP_WACS2_CMD);
+
+	ret = vortex_pwrap_wait_atomic(wrp, PWRAP_WACS_FSM_WFVLDCLR);
+	if (ret)
+		return ret;
+
+	*data = PWRAP_GET_WACS_RDATA(
+			pwrap_readl(wrp, PWRAP_WACS2_RDATA));
+
+	pwrap_writel(wrp, 1, PWRAP_WACS2_VLDCLR);
+
+	return vortex_pwrap_wait_atomic(wrp, PWRAP_WACS_FSM_IDLE);
+}
+
+static int vortex_mt6357_poweroff(struct sys_off_data *data)
+{
+	struct pmic_wrapper *wrp = data->cb_data;
+	u32 val, status;
+	int ret;
+
+	pr_emerg("V3POWEROFF: entering MT6357 poweroff\n");
+
+	status = pwrap_readl(wrp, PWRAP_WACS2_RDATA);
+
+	if (!(status & PWRAP_STATE_INIT_DONE0)) {
+		pr_emerg("V3POWEROFF: WACS2 not initialized\n");
+		return NOTIFY_DONE;
+	}
+
+	ret = vortex_pwrap_read_atomic(wrp,
+				      VORTEX_MT6357_PPCCTL0, &val);
+	if (ret) {
+		pr_emerg("V3POWEROFF: PPCCTL0 read failed: %d\n", ret);
+		return NOTIFY_DONE;
+	}
+
+	if (!(val & VORTEX_MT6357_PWRHOLD)) {
+		pr_emerg("V3POWEROFF: PWRHOLD already clear\n");
+		return NOTIFY_DONE;
+	}
+
+	pr_emerg("V3POWEROFF: releasing PWRHOLD, PPCCTL0=%04x\n", val);
+
+	val &= ~VORTEX_MT6357_PWRHOLD;
+
+	pwrap_writel(wrp,
+		     BIT(31) |
+		     ((VORTEX_MT6357_PPCCTL0 >> 1) << 16) |
+		     val,
+		     PWRAP_WACS2_CMD);
+
+	mdelay(1000);
+
+	pr_emerg("V3POWEROFF: poweroff did not complete\n");
+
+	return NOTIFY_DONE;
+}
 
 static int pwrap_probe(struct platform_device *pdev)
 {
@@ -2522,6 +2625,17 @@ static int pwrap_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(wrp->dev, ret,
 				     "failed to get clocks\n");
+
+	/* Preserve firmware PMIC timing and watchdog configuration. */
+	if (wrp->master->type == PWRAP_MT6739) {
+		if (!(pwrap_readl(wrp, PWRAP_WACS2_RDATA) &
+		      PWRAP_STATE_INIT_DONE0)) {
+			ret = dev_err_probe(wrp->dev, -ENODEV,
+					    "firmware did not initialize WACS2\n");
+			return ret;
+		}
+		goto register_regmap;
+	}
 
 	/* Enable internal dynamic clock */
 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_DCM)) {
@@ -2588,6 +2702,7 @@ static int pwrap_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+register_regmap:
 	wrp->regmap = devm_regmap_init(wrp->dev, NULL, wrp, wrp->slave->regops->regmap);
 	if (IS_ERR(wrp->regmap))
 		return PTR_ERR(wrp->regmap);
@@ -2597,6 +2712,21 @@ static int pwrap_probe(struct platform_device *pdev)
 		dev_dbg(wrp->dev, "failed to create child devices at %pOF\n",
 				np);
 		return ret;
+	}
+
+	if (wrp->master->type == PWRAP_MT6739 &&
+	    wrp->slave->type == PMIC_MT6357 &&
+	    of_property_read_bool(np, "vortex,pmic-poweroff")) {
+		ret = devm_register_sys_off_handler(wrp->dev,
+					SYS_OFF_MODE_POWER_OFF,
+					SYS_OFF_PRIO_HIGH,
+					vortex_mt6357_poweroff, wrp);
+		if (ret)
+			dev_warn(wrp->dev,
+				 "Failed to register Vortex poweroff: %d\n", ret);
+		else
+			dev_info(wrp->dev,
+				 "Vortex MT6357 poweroff handler enabled\n");
 	}
 
 	return 0;
