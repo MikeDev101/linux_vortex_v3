@@ -57,6 +57,8 @@
 #define RTC_AL_MTH_MASK        0x000f
 #define RTC_AL_YEA_MASK        0x007f
 
+#define RTC_AL_DOW             0x0020
+
 #define RTC_PDN1               0x002c
 #define RTC_PDN1_FAST_BOOT     BIT(13)
 
@@ -81,5 +83,8 @@ struct mt6397_rtc {
 	const struct mtk_rtc_data *data;
 	struct notifier_block   reboot_nb;
 };
+
+int mt6397_rtc_vortex_read(u8 *val);
+int mt6397_rtc_vortex_write(u8 val);
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

@@ -16,8 +16,11 @@
 #include <linux/pm.h>
 #include <linux/interrupt.h>
 #include <linux/power/mt6357-charger.h>
+#include <linux/power/vortex-v3-reset.h>
+#include <linux/wait.h>
 #include "mt6357-charge-policy.h"
 #include "mt6357-vendor-linear.h"
+#include "vortex-v3-charge-guard.h"
 #include "vortex-v3-battery-soc.h"
 
 #define MT6357_CHR_TOP_CON0	0x0a88
@@ -71,6 +74,15 @@
 #define MT6357_USB_BUDGET_MASK	0xffffU
 #define MT6357_USB_CONFIGURED	BIT(16)
 
+/* JEITA 0-10 C and 45-50 C: 4.2375 V, the step at or below the stock 4.24 V */
+#define MT6357_JEITA_CV_SELECTOR	8U
+
+/* A supply that sags under load is tried again after this long, for as long as it is there. */
+#define MT6357_SAG_HOLD_SEC	30
+
+/* 50 C: the policy stops here by itself; still at it for three passes means that did not help. */
+#define MT6357_GUARD_TEMP_0P1C	500
+
 /* Hypothetical diagnostic values, not validated hardware limits. */
 #define MT6357_DIAG_RESERVE_UA	400000U
 #define MT6357_DIAG_LIMIT_UA	70000U
@@ -119,6 +131,14 @@ void mt6357_usb_set_budget(unsigned int ma, bool configured)
 }
 EXPORT_SYMBOL_GPL(mt6357_usb_set_budget);
 
+/*
+ * Automatic charging waits this long after boot. A kernel that keeps crashing early then never charges, and there is
+ * time to switch charging off (charge_auto) on a phone that must not charge.
+ */
+static unsigned int charge_boot_hold_sec = 90;
+module_param(charge_boot_hold_sec, uint, 0444);
+MODULE_PARM_DESC(charge_boot_hold_sec, "Seconds after boot before automatic charging starts");
+
 static bool watchdog_test;
 module_param(watchdog_test, bool, 0400);
 MODULE_PARM_DESC(watchdog_test,
@@ -166,6 +186,13 @@ static const char * const mt6357_wdt_cut_names[] = {
 /* An expiry earlier than this is not the programmed 4 s window. */
 #define MT6357_WDT_CUT_EARLY_MS		3000
 #define MT6357_WDT_CUT_DEADLINE_MS	7000
+/*
+ * The same test on the real thing ("stall"): the safety loop's work item is blocked and the watchdog keeps its 32 s,
+ * counted from the loop's last feed up to about a second before the start.
+ */
+#define MT6357_WDT_STALL_TD_MS		32000
+#define MT6357_WDT_STALL_EARLY_MS	25000
+#define MT6357_WDT_STALL_DEADLINE_MS	40000
 /* After expiry, the current must fall within this time. */
 #define MT6357_WDT_CUT_HOLD_MS		2000
 /* Enough charge current that a cut moves the battery current by > 200 mA. */
@@ -188,6 +215,7 @@ static const char * const mt6357_wdt_cut_names[] = {
 
 struct mt6357_wdt_cut {
 	bool active;
+	bool stall;
 	enum mt6357_wdt_cut_result result;
 	const char *reason;
 	int error;
@@ -274,6 +302,23 @@ struct mt6357_battery {
 	 */
 	unsigned long charger_disable_calls;
 	struct mt6357_wdt_cut wdt_cut;
+	wait_queue_head_t stall_wait;
+	/* The charger was left on by the last pass; any disable clears it. */
+	bool hw_on;
+	bool charge_auto;
+	bool control_failed;
+	bool watchdog_expired;
+	time64_t watchdog_ignore_until_sec;
+	time64_t sag_hold_until_sec;
+	unsigned long sag_count;
+	bool last_online;
+	int guard_temp_limit_0p1c;
+	struct vortex_guard guard;
+	enum vortex_guard_trip trip;
+	enum vortex_guard_trip late_trip;
+	struct mt6357_charge_sample last_sample;
+	int last_gauge_ua;
+	const char *last_state_name;
 	struct delayed_work wdt_cut_work;
 	struct power_supply *battery;
 	struct power_supply *usb;
@@ -560,6 +605,183 @@ static int mt6357_charger_apply_hw_state(struct mt6357_battery *bat,
 					 const struct mt6357_vl_action *act,
 					 time64_t now_sec);
 
+static int mt6357_charger_disable(struct mt6357_battery *bat);
+
+static const char * const mt6357_trip_names[VORTEX_TRIP_COUNT] = {
+	[VORTEX_TRIP_NONE] = "none",
+	[VORTEX_TRIP_USER] = "requested",
+	[VORTEX_TRIP_TEMPERATURE] = "temperature",
+	[VORTEX_TRIP_OVERVOLTAGE] = "overvoltage",
+	[VORTEX_TRIP_OVERCURRENT] = "overcurrent",
+	[VORTEX_TRIP_CURRENT_WHEN_OFF] = "current_when_off",
+	[VORTEX_TRIP_CHARGE_TIME] = "charge_time",
+	[VORTEX_TRIP_NO_TERMINATION] = "no_termination",
+	[VORTEX_TRIP_SENSORS] = "sensors_failing",
+	[VORTEX_TRIP_STUCK_READINGS] = "stuck_readings",
+	[VORTEX_TRIP_CONTROL] = "charger_not_obeying",
+	[VORTEX_TRIP_WATCHDOG] = "charger_watchdog_expired",
+};
+
+/*
+ * Switch charging off until the next orderly restart. Caller holds charge_lock. The charger goes off first; with the
+ * switch latched nothing feeds CHRWDT any more either, so the hardware ends the charge even if that write failed.
+ */
+static void mt6357_kill_charging(struct mt6357_battery *bat, enum vortex_guard_trip trip)
+{
+	const struct mt6357_charge_sample *s = &bat->last_sample;
+	bool again = vortex_v3_charge_killed();
+	int off, stored;
+
+	bat->supervised_auth_until_sec = 0;
+	bat->hw_charge_authorized = false;
+	bat->vl_pulse_active = false;
+	off = mt6357_charger_disable(bat);
+
+	if (again) {
+		if (trip == VORTEX_TRIP_USER || bat->late_trip == trip)
+			return;
+		bat->late_trip = trip;
+		stored = 0;
+	} else {
+		bat->trip = trip;
+		stored = vortex_v3_charge_kill();
+	}
+	pr_crit("mt6357-battery: CHARGING %s: %s (vbat_uv=%d gauge_ua=%d path_ua=%d temp_0p1c=%d vbus_uv=%d charger_off=%d stored=%d)\n",
+		again ? "STILL ABNORMAL AFTER THE KILL SWITCH" : "STOPPED UNTIL THE NEXT ORDERLY RESTART",
+		mt6357_trip_names[trip], s->vbat_uv, bat->last_gauge_ua, bat->vl_last_ichg_ua,
+		s->compensated_temp, s->vbus_uv, off, stored);
+
+	/* From here the guard looks for trouble that goes on with the charger off, on fresh evidence. */
+	vortex_guard_init(&bat->guard);
+	bat->guard.since_on_sec = 0;
+}
+
+/* The checks every pass must survive before the charger may be fed or switched on. Caller holds charge_lock. */
+static void mt6357_guard_run(struct mt6357_battery *bat, const struct mt6357_charge_sample *s, int gauge_ua,
+			     int path_ua, int path_valid, int signature, unsigned int dt_sec)
+{
+	const struct vortex_guard_config cfg = {
+		.temp_limit_0p1c = bat->guard_temp_limit_0p1c,
+		.temp_window_sec = 600,
+		.vbat_limit_uv = 4450000,
+		.gauge_limit_ua = 520000,
+		.path_limit_ua = 600000,
+		.off_current_ua = 60000,
+		.max_charge_sec = 43200 + 300,	/* the policy's own timer comes first */
+		.full_current_ua = 150000,
+	};
+	unsigned int con1 = 0;
+	bool con1_ok = !regmap_read(bat->regmap, MT6357_CHR_CON1, &con1);
+	bool supply_ok = s->valid && s->online && !s->hardware_fault && s->vbus_uv >= 4600000;
+	struct vortex_guard_input in = {
+		.valid = s->valid && con1_ok,
+		.wanted = bat->last_online && (bat->charge_auto || bat->hw_charge_authorized),
+		.online = s->online,
+		.commanded_on = bat->hw_on,
+		.chr_en = !!(con1 & MT6357_CHR_EN),
+		.vbat_uv = s->vbat_uv,
+		.gauge_ua = gauge_ua,
+		.path_ua = path_ua,
+		.path_valid = path_valid,
+		.temp_0p1c = max(s->raw_temp, s->compensated_temp),
+		.control_failed = bat->control_failed ||
+			(supply_ok && con1_ok && bat->hw_on && !(con1 & MT6357_CHR_EN)),
+		.disable_failed = bat->hw_shutdown_fault,
+		.watchdog_expired = bat->watchdog_expired || (bat->hw_on && s->watchdog_fault),
+		.battery_full = bat->vl_ctx.batfull_latched,
+		.topoff_timeout = bat->vl_ctx.batfull_reason == MT6357_VL_FULL_TOPOFF_TIMEOUT,
+		.policy_timeout = bat->vl_ctx.safety_timeout_latched,
+		.raw_signature = signature,
+	};
+	enum vortex_guard_trip trip;
+
+	bat->watchdog_expired = false;
+	bat->control_failed = false;
+	if (s->valid)
+		bat->last_online = s->online;
+
+	trip = vortex_guard_step(&bat->guard, &cfg, &in, dt_sec);
+	if (trip != VORTEX_TRIP_NONE)
+		mt6357_kill_charging(bat, trip);
+}
+
+/*
+ * May this pass charge? Either automatically or by the bench authorization, and never with the kill switch latched.
+ * A lost or sagging supply only pauses: it is tried again by itself, forever. Caller holds charge_lock.
+ */
+static void mt6357_authorize(struct mt6357_battery *bat, const struct mt6357_charge_sample *s, time64_t now_sec)
+{
+	bool supervised;
+
+	if (s->valid && s->online && s->vbus_uv < 4600000 && bat->hw_on) {
+		bat->sag_hold_until_sec = now_sec + MT6357_SAG_HOLD_SEC;
+		bat->sag_count++;
+	} else if (s->valid && !s->online) {
+		bat->sag_hold_until_sec = 0;
+	}
+
+	/* The bench authorization needs a fresh one after every physical disconnect. */
+	supervised = s->online && now_sec < bat->supervised_auth_until_sec;
+	if (!supervised)
+		bat->supervised_auth_until_sec = 0;
+
+	/* config_valid: the limits were written and read back since the last connection, with the charger off. */
+	bat->hw_charge_authorized = !vortex_v3_charge_killed() && !bat->hw_shutdown_fault &&
+		(supervised ||
+		 (bat->charge_auto && s->valid && s->online && bat->config_valid &&
+		  now_sec >= charge_boot_hold_sec && now_sec >= bat->sag_hold_until_sec));
+	if (!bat->hw_charge_authorized)
+		bat->vl_pulse_active = false;
+}
+
+static const char *mt6357_state_name(struct mt6357_battery *bat, time64_t now_sec)
+{
+	const struct mt6357_charge_sample *s = &bat->last_sample;
+
+	if (vortex_v3_charge_killed())
+		return "killed";
+	if (!s->valid)
+		return "sensor_error";
+	if (!s->online)
+		return "no_usb";
+	if (!bat->charge_auto && !bat->supervised_auth_until_sec)
+		return "off";
+	if (!bat->supervised_auth_until_sec && now_sec < charge_boot_hold_sec)
+		return "boot_wait";
+	if (now_sec < bat->sag_hold_until_sec || s->vbus_uv < 4600000)
+		return "weak_supply";
+	switch (bat->vl_ctx.state) {
+	case MT6357_VL_CC:
+		return "charging";
+	case MT6357_VL_TOPOFF:
+		return "topping_off";
+	case MT6357_VL_BATFULL:
+		return "full";
+	case MT6357_VL_ERROR:
+		if (bat->vl_ctx.jeita_zone == MT6357_JEITA_BELOW_T0)
+			return "too_cold";
+		if (bat->vl_ctx.jeita_zone == MT6357_JEITA_ABOVE_T4)
+			return "too_hot";
+		return "fault_pause";
+	default:
+		return "usb_not_ready";
+	}
+}
+
+/* One kernel message per change; the console is kept in ramoops, so this outlives a forced restart. */
+static void mt6357_log_state(struct mt6357_battery *bat, time64_t now_sec)
+{
+	const struct mt6357_charge_sample *s = &bat->last_sample;
+	const char *name = mt6357_state_name(bat, now_sec);
+
+	if (name == bat->last_state_name)
+		return;
+	pr_notice("mt6357-battery: charge state %s -> %s (vbat_uv=%d gauge_ua=%d temp_0p1c=%d vbus_uv=%d full_reason=%u charge_sec=%u)\n",
+		  bat->last_state_name ?: "start", name, s->vbat_uv, bat->last_gauge_ua, s->compensated_temp,
+		  s->vbus_uv, bat->vl_ctx.batfull_reason, bat->vl_ctx.total_charge_sec);
+	bat->last_state_name = name;
+}
+
 static unsigned int mt6357_evaluate_hardware(
 	struct mt6357_battery *bat)
 {
@@ -701,22 +923,34 @@ done:
 		time64_t now_sec = ktime_get_boottime_seconds();
 		unsigned int dt_sec = 0;
 		struct mt6357_charge_sample shadow_s = s;
+		int ichg_ua = 0, ichg_valid = 0;
+		int v_isense_mv = 0, v_bat_mv = 0;
+		int isense_raw = 0, batadc_raw = 0;
 
-		if (!s.online) {
-			/* Supervised charging requires fresh authorization after physical USB disconnect. */
-			if (bat->supervised_auth_until_sec > 0 || bat->hw_charge_authorized) {
-				bat->supervised_auth_until_sec = 0;
-				bat->hw_charge_authorized = false;
-				bat->vl_pulse_active = false;
+		if (bat->shadow_last_sec > 0 && now_sec > bat->shadow_last_sec)
+			dt_sec = (unsigned int)min_t(time64_t,
+				now_sec - bat->shadow_last_sec, 3600);
+
+		if (!IS_ERR_OR_NULL(bat->isense)) {
+			(void)iio_read_channel_raw(bat->isense, &isense_raw);
+			(void)iio_read_channel_raw(bat->batadc, &batadc_raw);
+			if (iio_read_channel_processed(bat->isense, &v_isense_mv) >= 0 &&
+			    iio_read_channel_processed(bat->batadc, &v_bat_mv) >= 0) {
+				/* Vendor pmic_get_charging_current(): (ISENSE - BATADC) / 56 mOhm */
+				ichg_ua = (v_isense_mv - v_bat_mv) * 1000000 / 56;
+				ichg_valid = 1;
 			}
-		} else if (bat->supervised_auth_until_sec > 0 &&
-		    now_sec < bat->supervised_auth_until_sec &&
-		    !bat->hw_shutdown_fault) {
-			bat->hw_charge_authorized = true;
-		} else {
-			bat->supervised_auth_until_sec = 0;
-			bat->hw_charge_authorized = false;
 		}
+
+		if (s.valid) {
+			bat->last_sample = s;
+			bat->last_gauge_ua = fg.cic2_ua;
+		}
+		bat->last_sample.valid = s.valid;
+		mt6357_guard_run(bat, &s, fg.cic2_ua, ichg_ua, ichg_valid,
+				 isense_raw ^ (batadc_raw << 8) ^ (fg.cic2_ua << 4), dt_sec);
+
+		mt6357_authorize(bat, &s, now_sec);
 
 		if (bat->shadow_auth_until_sec > 0 && now_sec < bat->shadow_auth_until_sec) {
 			shadow_s.profile_valid = 1;
@@ -725,9 +959,6 @@ done:
 			bat->shadow_auth_until_sec = 0;
 		}
 
-		if (bat->shadow_last_sec > 0 && now_sec > bat->shadow_last_sec)
-			dt_sec = (unsigned int)min_t(time64_t,
-				now_sec - bat->shadow_last_sec, 3600);
 		bat->shadow_last_sec = now_sec;
 		bat->shadow_prev_state = bat->shadow_fsm.state;
 		mt6357_charge_fsm_step(&bat->shadow_fsm, &shadow_cfg, &shadow_s, dt_sec);
@@ -754,22 +985,8 @@ done:
 				.cv_t2_t3_uv = 4400000,
 				.cv_t3_t4_uv = 4240000,
 			};
-			int ichg_ua = 0;
-			int ichg_valid = 0;
-			int v_isense_mv = 0, v_bat_mv = 0;
-			int isense_raw = 0, batadc_raw = 0;
 			unsigned int prev_reset_reason = bat->vl_ctx.last_term_reset_reason;
 			unsigned int prev_full_cnt = bat->vl_ctx.full_check_count;
-			if (!IS_ERR_OR_NULL(bat->isense) && !IS_ERR_OR_NULL(bat->batadc)) {
-				(void)iio_read_channel_raw(bat->isense, &isense_raw);
-				(void)iio_read_channel_raw(bat->batadc, &batadc_raw);
-				if (iio_read_channel_processed(bat->isense, &v_isense_mv) == 0 &&
-				    iio_read_channel_processed(bat->batadc, &v_bat_mv) == 0) {
-					/* Vendor pmic_get_charging_current(): (ISENSE - BATADC) / 56 mOhm */
-					ichg_ua = (v_isense_mv - v_bat_mv) * 1000000 / 56;
-					ichg_valid = 1;
-				}
-			}
 			bat->vl_last_ichg_ua = ichg_ua;
 			bat->vl_last_ichg_valid = ichg_valid;
 			bat->vl_last_isense_raw = isense_raw;
@@ -788,7 +1005,7 @@ done:
 				.vbat_unloaded_uv = shadow_s.vbat_uv,
 				.ichg_ua = ichg_ua,
 				.temp_0p1c = shadow_s.raw_temp,
-				.usb_budget_ua = (int)bat->sampled_usb_budget,
+				.usb_budget_ua = (int)bat->sampled_usb_budget * 1000,
 				.unloaded_pulse_active = bat->vl_pulse_active,
 				.ichg_valid = ichg_valid,
 			};
@@ -813,6 +1030,7 @@ done:
 			}
 			(void)mt6357_charger_apply_hw_state(bat, &bat->vl_last_act,
 							    now_sec);
+			mt6357_log_state(bat, now_sec);
 		}
 	}
 
@@ -865,11 +1083,44 @@ static int mt6357_charger_disable(struct mt6357_battery *bat)
 	int ret;
 
 	bat->charger_disable_calls++;
+	bat->hw_on = false;
 	ret = mt6357_chr_hw_disable_seq(&mt6357_kernel_reg_ops, bat->regmap);
 
 	if (ret)
 		bat->hw_shutdown_fault = true;
 	return ret;
+}
+
+/*
+ * Program this pass's voltage and current (temperature zone, USB budget), never above the verified 4.40 V / 450 mA,
+ * and check that the overvoltage protections are still set. Caller holds charge_lock.
+ */
+static int mt6357_charger_set_limits(struct mt6357_battery *bat, const struct mt6357_vl_action *act)
+{
+	unsigned int cv = act->target_cv_uv >= 4400000 ? MT6357_DIAG_CV_SELECTOR : MT6357_JEITA_CV_SELECTOR;
+	int cs = mt6357_select_ichg(act->target_ichg_ua);
+	unsigned int con0, con3, con5;
+	int ret;
+
+	if (act->target_cv_uv < 4237500 || cs < (int)MT6357_DIAG_CS_SELECTOR)
+		return -ERANGE;
+
+	ret = regmap_update_bits(bat->regmap, MT6357_CHR_TOP_CON5, MT6357_VBAT_CV_VTH, cv);
+	if (!ret)
+		ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON0, MT6357_CS_VTH, cs);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_TOP_CON5, &con5);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_CON0, &con0);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_TOP_CON3, &con3);
+	if (ret)
+		return ret;
+	if ((con5 & MT6357_VBAT_CV_VTH) != cv || (con0 & MT6357_CS_VTH) != cs ||
+	    (con0 & (MT6357_VBAT_OV_EN | MT6357_VCDT_HV_EN)) != (MT6357_VBAT_OV_EN | MT6357_VCDT_HV_EN) ||
+	    (con3 & MT6357_VBAT_OV_VTH) != MT6357_DIAG_OV_SELECTOR << 11)
+		return -EIO;
+	return 0;
 }
 
 /*
@@ -914,19 +1165,22 @@ static int mt6357_charger_apply_hw_state(struct mt6357_battery *bat,
 		return mt6357_charger_disable(bat);
 	}
 
-	if (act->kick_wdt) {
-		ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON9,
-					 MT6357_CHRWDT_WR, MT6357_CHRWDT_WR);
-		if (ret) {
-			(void)mt6357_charger_disable(bat);
-			return ret;
-		}
+	ret = mt6357_charger_set_limits(bat, act);
+	if (ret) {
+		/* The next unauthorized pass writes the whole protection set again. */
+		bat->config_valid = false;
+		bat->control_failed = true;
+		(void)mt6357_charger_disable(bat);
+		return ret;
 	}
 
 	ret = mt6357_chr_hw_arm_and_enable_seq(&mt6357_kernel_reg_ops,
 					       bat->regmap, &rb_fail);
 	if (rb_fail)
 		bat->hw_shutdown_fault = true;
+	bat->hw_on = !ret;
+	if (ret)
+		bat->control_failed = true;
 	return ret;
 }
 
@@ -1262,6 +1516,10 @@ static void mt6357_charge_worker(struct work_struct *work)
 		to_delayed_work(work),
 		struct mt6357_battery, charge_work);
 
+	/* Stall test: hang here like a stuck safety loop would. Only the hardware can end the charge now. */
+	if (READ_ONCE(bat->wdt_cut.active) && READ_ONCE(bat->wdt_cut.stall))
+		wait_event_timeout(bat->stall_wait, !READ_ONCE(bat->wdt_cut.active), 60 * HZ);
+
 	mutex_lock(&bat->charge_lock);
 
 	if (bat->monitoring && bat->wdt_cut.active) {
@@ -1346,8 +1604,12 @@ static irqreturn_t mt6357_charger_irq(int irq, void *data)
 		bat->chrdet_irq_count++;
 	else if (irq == bat->vbus_ov_irq)
 		bat->vbus_ov_irq_count++;
-	else if (irq == bat->watchdog_irq)
+	else if (irq == bat->watchdog_irq) {
 		bat->watchdog_irq_count++;
+		if (bat->hw_on && !bat->wdt_cut.active &&
+		    ktime_get_boottime_seconds() >= bat->watchdog_ignore_until_sec)
+			bat->watchdog_expired = true;
+	}
 
 	bat->config_valid = false;
 	bat->source_valid = false;
@@ -1444,7 +1706,10 @@ static void mt6357_wdt_cut_finish(struct mt6357_battery *bat,
 {
 	struct mt6357_wdt_cut *t = &bat->wdt_cut;
 
-	t->active = false;
+	WRITE_ONCE(t->active, false);
+	wake_up_all(&bat->stall_wait);
+	/* The expiry this test provoked must not count as a missed feed if its interrupt comes late. */
+	bat->watchdog_ignore_until_sec = ktime_get_boottime_seconds() + 3;
 	t->result = result;
 	t->reason = reason;
 	t->error = error;
@@ -1570,7 +1835,8 @@ static void mt6357_wdt_cut_worker(struct work_struct *work)
 			 */
 			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_INCONCLUSIVE,
 					      "current_fell_before_expiry", 0);
-		} else if (elapsed >= MT6357_WDT_CUT_DEADLINE_MS) {
+		} else if (elapsed >= (t->stall ? MT6357_WDT_STALL_DEADLINE_MS :
+					       MT6357_WDT_CUT_DEADLINE_MS)) {
 			mt6357_wdt_cut_finish(bat,
 					      MT6357_WDT_CUT_FAIL_NO_EXPIRY,
 					      "no_expiry_flag", 0);
@@ -1594,7 +1860,7 @@ static void mt6357_wdt_cut_worker(struct work_struct *work)
 
 	if (t->low_polls >= MT6357_WDT_CUT_CONFIRM_POLLS) {
 		t->cut_ms = max(elapsed, 1U);
-		if (t->out_ms < MT6357_WDT_CUT_EARLY_MS)
+		if (t->out_ms < (t->stall ? MT6357_WDT_STALL_EARLY_MS : MT6357_WDT_CUT_EARLY_MS))
 			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_INCONCLUSIVE,
 					      "expired_before_window", 0);
 		else if (t->ichg_last_before_out_ua <
@@ -1621,7 +1887,7 @@ out:
 }
 
 /* Caller holds charge_lock. */
-static int mt6357_wdt_cut_start(struct mt6357_battery *bat)
+static int mt6357_wdt_cut_start(struct mt6357_battery *bat, bool stall)
 {
 	struct mt6357_wdt_cut *t = &bat->wdt_cut;
 	unsigned int top0, con1, con9;
@@ -1635,7 +1901,7 @@ static int mt6357_wdt_cut_start(struct mt6357_battery *bat)
 	    bat->hw_shutdown_fault)
 		return -EPERM;
 	if (bat->supervised_auth_until_sec <
-	    now_sec + MT6357_WDT_CUT_MIN_AUTH_SEC)
+	    now_sec + (stall ? MT6357_WDT_STALL_DEADLINE_MS / MSEC_PER_SEC : 0) + MT6357_WDT_CUT_MIN_AUTH_SEC)
 		return -EAGAIN;
 	if (bat->vl_pulse_active ||
 	    (bat->vl_ctx.state != MT6357_VL_CC &&
@@ -1659,13 +1925,14 @@ static int mt6357_wdt_cut_start(struct mt6357_battery *bat)
 	    temp > MT6357_WDT_CUT_TEMP_HI_0P1C)
 		return -EAGAIN;
 
-	/* WR loads the new TD into PCHR_DIG and restarts the timer. */
-	ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON9,
-				 MT6357_CHRWDT_TD | MT6357_CHRWDT_WR,
-				 MT6357_CHRWDT_4S | MT6357_CHRWDT_WR);
+	/* WR loads the new TD into PCHR_DIG and restarts the timer. A stall leaves the watchdog exactly as it is. */
+	if (!stall)
+		ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON9,
+					 MT6357_CHRWDT_TD | MT6357_CHRWDT_WR,
+					 MT6357_CHRWDT_4S | MT6357_CHRWDT_WR);
 	if (!ret)
 		ret = regmap_read(bat->regmap, MT6357_CHR_CON9, &con9);
-	if (!ret && ((con9 & MT6357_CHRWDT_TD) != MT6357_CHRWDT_4S ||
+	if (!ret && ((con9 & MT6357_CHRWDT_TD) != (stall ? MT6357_CHRWDT_32S : MT6357_CHRWDT_4S) ||
 		     !(con9 & MT6357_CHRWDT_EN)))
 		ret = -EIO;
 	if (ret) {
@@ -1674,7 +1941,8 @@ static int mt6357_wdt_cut_start(struct mt6357_battery *bat)
 	}
 
 	memset(t, 0, sizeof(*t));
-	t->active = true;
+	t->stall = stall;
+	WRITE_ONCE(t->active, true);
 	t->result = MT6357_WDT_CUT_RUNNING;
 	t->reason = "running";
 	t->start = ktime_get();
@@ -1686,7 +1954,7 @@ static int mt6357_wdt_cut_start(struct mt6357_battery *bat)
 	t->temp_max_0p1c = temp;
 
 	pr_info("mt6357-battery: wdt_cut: start ichg_ua=%d fg_ua=%d vbat_mv=%d temp_0p1c=%d td_ms=%d\n",
-		ichg_ua, fg_ua, vbat_mv, temp, MT6357_WDT_CUT_TD_MS);
+		ichg_ua, fg_ua, vbat_mv, temp, stall ? MT6357_WDT_STALL_TD_MS : MT6357_WDT_CUT_TD_MS);
 
 	mod_delayed_work(system_wq, &bat->wdt_cut_work,
 			 msecs_to_jiffies(MT6357_WDT_CUT_POLL_MS));
@@ -1707,7 +1975,7 @@ static ssize_t chrwdt_cutoff_test_show(struct device *dev,
 	return sysfs_emit(buf,
 		"active=%u\nresult=%s\nreason=%s\nerror=%d\ntd_ms=%d\nout_ms=%u\ncut_ms=%u\nichg_before_ua=%d\nichg_last_before_out_ua=%d\nichg_min_after_out_ua=%d\nfg_last_before_out_ua=%d\nfg_min_after_out_ua=%d\nvbat_max_mv=%d\ntemp_max_0p1c=%d\npolls=%u\n",
 		t.active ? 1U : 0U, mt6357_wdt_cut_names[t.result],
-		t.reason ? t.reason : "none", t.error, MT6357_WDT_CUT_TD_MS,
+		t.reason ? t.reason : "none", t.error, t.stall ? MT6357_WDT_STALL_TD_MS : MT6357_WDT_CUT_TD_MS,
 		t.out_ms, t.cut_ms, t.ichg_before_ua,
 		t.ichg_last_before_out_ua, t.ichg_min_after_out_ua,
 		t.fg_last_before_out_ua, t.fg_min_after_out_ua, t.vbat_max_mv, t.temp_max_0p1c,
@@ -1719,15 +1987,14 @@ static ssize_t chrwdt_cutoff_test_store(struct device *dev,
 					const char *buf, size_t count)
 {
 	struct mt6357_battery *bat = dev_get_drvdata(dev);
-	bool run;
+	bool stall = sysfs_streq(buf, "stall");
 	int ret;
 
-	ret = kstrtobool(buf, &run);
-	if (ret || !run)
+	if (!stall && !sysfs_streq(buf, "1"))
 		return -EINVAL;
 
 	mutex_lock(&bat->charge_lock);
-	ret = mt6357_wdt_cut_start(bat);
+	ret = mt6357_wdt_cut_start(bat, stall);
 	mutex_unlock(&bat->charge_lock);
 
 	return ret ? ret : count;
@@ -2179,7 +2446,7 @@ static ssize_t charge_supervised_auth_sec_store(
 		bat->hw_charge_authorized = false;
 		bat->vl_pulse_active = false;
 		(void)mt6357_charger_disable(bat);
-	} else if (bat->hw_shutdown_fault || bat->wdt_cut.active) {
+	} else if (bat->hw_shutdown_fault || bat->wdt_cut.active || vortex_v3_charge_killed()) {
 		mutex_unlock(&bat->charge_lock);
 		return -EBUSY;
 	} else {
@@ -2368,7 +2635,7 @@ static ssize_t charge_decision_show(
 		"charge_candidate_selector=%d\n"
 		"charge_candidate_ua=%u\n"
 		"charge_blockers=0x%08x\n"
-		"charge_authorized=0\n",
+		"charge_authorized=%d\n",
 		bat->monitoring,
 		bat->sample_count,
 		live & MT6357_USB_BUDGET_MASK,
@@ -2384,7 +2651,8 @@ static ssize_t charge_decision_show(
 		MT6357_DIAG_LIMIT_UA,
 		selector,
 		candidate_ua,
-		blockers);
+		blockers,
+		bat->hw_charge_authorized);
 
 	mutex_unlock(&bat->charge_lock);
 
@@ -2512,7 +2780,129 @@ out:
 
 static DEVICE_ATTR_RO(charger_hw);
 
+static ssize_t charge_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	time64_t now_sec = ktime_get_boottime_seconds();
+	unsigned int con1 = 0, con5 = 0;
+	struct mt6357_charge_sample s;
+	ssize_t len;
+	int ret;
+
+	mutex_lock(&bat->charge_lock);
+	s = bat->last_sample;
+	ret = regmap_read(bat->regmap, MT6357_CHR_CON1, &con1);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_TOP_CON5, &con5);
+	if (ret) {
+		mutex_unlock(&bat->charge_lock);
+		return ret;
+	}
+	len = sysfs_emit(buf,
+		"state=%s\nkilled=%d\nkill_stored=%d\nkill_reason=%s\nabnormal_after_kill=%s\nlast_reset=%s\n"
+		"auto=%d\nvalid=%d\nusb=%d\ncharger_on=%d\nvbat_uv=%d\ngauge_ua=%d\npath_ua=%d\ntemp_0p1c=%d\nvbus_uv=%d\n"
+		"cv_selector=%u\njeita_zone=%d\ncharge_sec=%u\ntopoff_sec=%u\nfull_reason=%s\nsag_count=%lu\n"
+		"unplug_events=%lu\nwatchdog_expiries=%lu\npasses=%lu\npass_age_sec=%lld\ntemp_limit_0p1c=%d\n",
+		mt6357_state_name(bat, now_sec), vortex_v3_charge_killed(), vortex_v3_charge_kill_stored(),
+		bat->trip == VORTEX_TRIP_NONE && vortex_v3_charge_killed() ?
+			"kept_from_before_restart" : mt6357_trip_names[bat->trip],
+		mt6357_trip_names[bat->late_trip], vortex_v3_reset_reason(),
+		bat->charge_auto, s.valid, s.online, !!(con1 & MT6357_CHR_EN), s.vbat_uv, bat->last_gauge_ua,
+		bat->vl_last_ichg_ua, s.compensated_temp, s.vbus_uv, (unsigned int)(con5 & MT6357_VBAT_CV_VTH),
+		bat->vl_ctx.jeita_zone, bat->vl_ctx.total_charge_sec, bat->vl_ctx.topoff_sec,
+		bat->vl_ctx.batfull_reason == MT6357_VL_FULL_NORMAL_CURRENT ? "current" :
+		bat->vl_ctx.batfull_reason == MT6357_VL_FULL_TOPOFF_TIMEOUT ? "time" : "none",
+		bat->sag_count, bat->chrdet_irq_count, bat->watchdog_irq_count, bat->sample_count,
+		(long long)(now_sec - bat->shadow_last_sec), bat->guard_temp_limit_0p1c);
+	mutex_unlock(&bat->charge_lock);
+	return len;
+}
+
+static DEVICE_ATTR_RO(charge_status);
+
+static ssize_t charge_kill_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", vortex_v3_charge_killed());
+}
+
+/* One way only: there is no value that clears it. */
+static ssize_t charge_kill_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+
+	if (!sysfs_streq(buf, "1"))
+		return -EPERM;
+	mutex_lock(&bat->charge_lock);
+	mt6357_kill_charging(bat, VORTEX_TRIP_USER);
+	mutex_unlock(&bat->charge_lock);
+	return count;
+}
+
+static DEVICE_ATTR_RW(charge_kill);
+
+static ssize_t charge_auto_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(bat->charge_auto));
+}
+
+/* An ordinary pause, back on after every boot; not the kill switch. */
+static ssize_t charge_auto_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	bool on;
+	int ret = kstrtobool(buf, &on);
+
+	if (ret)
+		return ret;
+	mutex_lock(&bat->charge_lock);
+	bat->charge_auto = on;
+	if (!on && !bat->supervised_auth_until_sec) {
+		bat->hw_charge_authorized = false;
+		bat->vl_pulse_active = false;
+		ret = mt6357_charger_disable(bat);
+	}
+	if (bat->monitoring)
+		mod_delayed_work(system_wq, &bat->charge_work, 0);
+	mutex_unlock(&bat->charge_lock);
+	return ret ?: count;
+}
+
+static DEVICE_ATTR_RW(charge_auto);
+
+static ssize_t charge_temp_limit_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(bat->guard_temp_limit_0p1c));
+}
+
+/* The kill switch's temperature limit in 0.1 C. It can be lowered (to test the trip) and put back, never raised. */
+static ssize_t charge_temp_limit_store(struct device *dev, struct device_attribute *attr, const char *buf,
+				       size_t count)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	int limit;
+	int ret = kstrtoint(buf, 10, &limit);
+
+	if (ret)
+		return ret;
+	if (limit < 0 || limit > MT6357_GUARD_TEMP_0P1C)
+		return -ERANGE;
+	mutex_lock(&bat->charge_lock);
+	bat->guard_temp_limit_0p1c = limit;
+	mutex_unlock(&bat->charge_lock);
+	return count;
+}
+
+static DEVICE_ATTR_RW(charge_temp_limit);
+
 static struct attribute *mt6357_battery_attrs[] = {
+	&dev_attr_charge_status.attr,
+	&dev_attr_charge_kill.attr,
+	&dev_attr_charge_auto.attr,
+	&dev_attr_charge_temp_limit.attr,
 	&dev_attr_charge_blockers.attr,
 	&dev_attr_fg_snapshot.attr,
 	&dev_attr_fg_hw.attr,
@@ -2758,6 +3148,16 @@ static int mt6357_battery_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 			"Cannot establish safe charger state\n");
 
+	/* The kill switch outlives a forced restart: know it before anything can charge. */
+	ret = vortex_v3_reset_ready(bat->regmap);
+	if (ret)
+		return dev_err_probe(dev, ret, "No reset record yet\n");
+
+	vortex_guard_init(&bat->guard);
+	bat->guard_temp_limit_0p1c = MT6357_GUARD_TEMP_0P1C;
+	bat->charge_auto = true;
+	init_waitqueue_head(&bat->stall_wait);
+
 	/* Match vendor fgauge_initial(): clear FG_SON_SLP_EN. */
 	mutex_lock(&bat->fg_lock);
 	ret = regmap_update_bits(bat->regmap,
@@ -2859,6 +3259,8 @@ static void mt6357_battery_shutdown(struct platform_device *pdev)
 		dev_crit(&pdev->dev,
 			"Charger shutdown verification failed: %d\n",
 			bat->control_error);
+	else if (vortex_v3_reset_orderly())
+		dev_err(&pdev->dev, "The next boot will not see this as an orderly restart\n");
 }
 
 static int mt6357_battery_suspend(struct device *dev)

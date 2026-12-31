@@ -245,6 +245,46 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.set_alarm  = mtk_rtc_set_alarm,
 };
 
+/*
+ * One byte of the RTC domain for drivers/power/reset/vortex-v3-reset.c: RTC_AL_DOW[15:8], which the vendor kernel
+ * calls RTC_NEW_SPARE2 and does not use. The alarm never compares the day of the week, and setting an alarm writes
+ * the high bits back as they were.
+ */
+static struct mt6397_rtc *vortex_rtc;
+
+int mt6397_rtc_vortex_read(u8 *val)
+{
+	struct mt6397_rtc *rtc = smp_load_acquire(&vortex_rtc);
+	unsigned int reg;
+	int ret;
+
+	if (!rtc)
+		return -EPROBE_DEFER;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_AL_DOW, &reg);
+	mutex_unlock(&rtc->lock);
+	if (!ret)
+		*val = reg >> 8;
+	return ret;
+}
+
+int mt6397_rtc_vortex_write(u8 val)
+{
+	struct mt6397_rtc *rtc = smp_load_acquire(&vortex_rtc);
+	int ret;
+
+	if (!rtc)
+		return -EPROBE_DEFER;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_DOW, 0xff00, val << 8);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+	return ret;
+}
+
 static int mtk_rtc_reboot_notifier(struct notifier_block *nb,
 				   unsigned long action, void *data)
 {
@@ -333,7 +373,11 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(&pdev->dev, "Failed to register reboot notifier: %d\n", ret);
 
-	return devm_rtc_register_device(rtc->rtc_dev);
+	ret = devm_rtc_register_device(rtc->rtc_dev);
+	/* Built in and never unbound on this phone, so the pointer stays good. */
+	if (!ret && of_machine_is_compatible("vortex,v3"))
+		smp_store_release(&vortex_rtc, rtc);
+	return ret;
 }
 
 #ifdef CONFIG_PM_SLEEP
@@ -381,6 +425,7 @@ MODULE_DEVICE_TABLE(of, mt6397_rtc_of_match);
 static struct platform_driver mtk_rtc_driver = {
 	.driver = {
 		.name = "mt6397-rtc",
+		.suppress_bind_attrs = true,
 		.of_match_table = mt6397_rtc_of_match,
 		.pm = &mt6397_pm_ops,
 	},
