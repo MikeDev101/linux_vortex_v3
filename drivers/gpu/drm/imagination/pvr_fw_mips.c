@@ -105,14 +105,23 @@ pvr_mips_wrapper_init(struct pvr_device *pvr_dev)
 	if (WARN_ON(err))
 		return err;
 
-	/* Currently MIPS FW only supported with physical bus width > 32 bits. */
-	if (WARN_ON(phys_bus_width <= 32))
-		return -EINVAL;
-
-	pvr_cr_write32(pvr_dev, ROGUE_CR_MIPS_WRAPPER_CONFIG,
-		       (ROGUE_MIPSFW_REGISTERS_VIRTUAL_BASE >>
-			ROGUE_MIPSFW_WRAPPER_CONFIG_REGBANK_ADDR_ALIGN) |
-		       ROGUE_CR_MIPS_WRAPPER_CONFIG_BOOT_ISA_MODE_MICROMIPS);
+	/*
+	 * The wrapper identifies register-bank transactions by the top 16
+	 * bits of the physical address emitted by the MIPS. With a physical
+	 * bus wider than 32 bits the firmware maps the register bank at its
+	 * virtual base; with a 32-bit bus it maps it at the physical base
+	 * (as the vendor driver does), so configure the physical base then.
+	 */
+	if (phys_bus_width <= 32)
+		pvr_cr_write32(pvr_dev, ROGUE_CR_MIPS_WRAPPER_CONFIG,
+			       (pvr_dev->regs_resource->start >>
+				ROGUE_MIPSFW_WRAPPER_CONFIG_REGBANK_ADDR_ALIGN) |
+			       ROGUE_CR_MIPS_WRAPPER_CONFIG_BOOT_ISA_MODE_MICROMIPS);
+	else
+		pvr_cr_write32(pvr_dev, ROGUE_CR_MIPS_WRAPPER_CONFIG,
+			       (ROGUE_MIPSFW_REGISTERS_VIRTUAL_BASE >>
+				ROGUE_MIPSFW_WRAPPER_CONFIG_REGBANK_ADDR_ALIGN) |
+			       ROGUE_CR_MIPS_WRAPPER_CONFIG_BOOT_ISA_MODE_MICROMIPS);
 
 	/* Configure remap for boot code, boot data and exceptions code areas. */
 	pvr_cr_write64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP1_CONFIG1,
@@ -122,12 +131,14 @@ pvr_mips_wrapper_init(struct pvr_device *pvr_dev)
 		       (mips_data->boot_code_dma_addr &
 			~ROGUE_CR_MIPS_ADDR_REMAP1_CONFIG2_ADDR_OUT_CLRMSK) | remap_settings);
 
-	if (PVR_HAS_QUIRK(pvr_dev, 63553)) {
-		/*
-		 * WA always required on 36 bit cores, to avoid continuous unmapped memory accesses
-		 * to address 0x0.
-		 */
-		WARN_ON(phys_bus_width != 36);
+	/*
+	 * WA always required on minimum-36-bit cores, to avoid continuous
+	 * unmapped memory accesses to address 0x0. On a 32-bit bus core it
+	 * is only required when address 0 is not a valid device address
+	 * (register base at 0).
+	 */
+	if (PVR_HAS_QUIRK(pvr_dev, 63553) &&
+	    (phys_bus_width > 32 || pvr_dev->regs_resource->start == 0)) {
 
 		pvr_cr_write64(pvr_dev, ROGUE_CR_MIPS_ADDR_REMAP5_CONFIG1,
 			       ROGUE_CR_MIPS_ADDR_REMAP5_CONFIG1_MODE_ENABLE_EN);
