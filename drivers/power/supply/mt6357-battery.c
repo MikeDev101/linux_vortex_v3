@@ -87,6 +87,10 @@
 /* A supply that sags under load is tried again after this long, for as long as it is there. */
 #define MT6357_SAG_HOLD_SEC	30
 
+/* After USB power arrives (or a boot with it) charging must follow within a second: look again this soon, this long. */
+#define MT6357_START_RETRY_MS	50
+#define MT6357_START_WINDOW_MS	3000
+
 /* 50 C: the policy stops here by itself; still at it for three passes means that did not help. */
 #define MT6357_GUARD_TEMP_0P1C	500
 
@@ -148,10 +152,11 @@ void mt6357_usb_host_seen(void)
 EXPORT_SYMBOL_GPL(mt6357_usb_host_seen);
 
 /*
- * Automatic charging waits this long after boot. A kernel that keeps crashing early then never charges, and there is
- * time to switch charging off (charge_auto) on a phone that must not charge.
+ * For a phone that must not charge right after boot: time to switch charging off (charge_auto). Not needed for safety: the
+ * charger stays off until this kernel has checked everything, the kill switch outlives a restart, and a kernel that dies
+ * stops feeding CHRWDT, which ends the charge after 32 s.
  */
-static unsigned int charge_boot_hold_sec = 90;
+static unsigned int charge_boot_hold_sec;
 module_param(charge_boot_hold_sec, uint, 0444);
 MODULE_PARM_DESC(charge_boot_hold_sec, "Seconds after boot before automatic charging starts");
 
@@ -302,6 +307,9 @@ struct mt6357_battery {
 	unsigned long usb_generation_rejects;
 	bool sampled_usb_configured;
 	bool plain_charger;
+	ktime_t power_at;		/* USB power arrived, or this driver started with it */
+	int start_ms, current_ms;	/* from there to the charger on, and to its current; -1: not yet */
+	struct delayed_work start_work;
 	long long plain_since_sec;
 	bool source_valid;
 	int candidate_selector;
@@ -970,7 +978,7 @@ done:
 		bat->plain_charger = mt6357_plain_charger(&bat->plain_since_sec, s.online,
 			bat->sampled_usb_configured, ktime_get_boottime_seconds());
 	}
-	if (bat->plain_charger) {
+	if (mt6357_no_host(s.valid && s.online, bat->sampled_usb_configured)) {
 		bat->sampled_usb_budget = MT6357_PLAIN_CHARGER_MA;
 		bat->sampled_usb_configured = true;
 	}
@@ -1626,6 +1634,55 @@ fail:
 	return ret;
 }
 
+/* USB power arrived: time the start of the charge from here. Caller holds charge_lock. */
+static void mt6357_power_arrived(struct mt6357_battery *bat, ktime_t at)
+{
+	bat->power_at = at;
+	bat->start_ms = -1;
+	bat->current_ms = -1;
+}
+
+/* How long the first current took after USB power. Reads only: the safety loop keeps its own pace. */
+static void mt6357_start_worker(struct work_struct *work)
+{
+	struct mt6357_battery *bat = container_of(to_delayed_work(work), struct mt6357_battery, start_work);
+	int isense_mv, bat_mv, path_ua = 0, ms;
+
+	mutex_lock(&bat->charge_lock);
+	ms = ktime_ms_delta(ktime_get_boottime(), bat->power_at);
+	if (!bat->monitoring || !bat->hw_on || bat->current_ms >= 0 || !bat->isense)
+		goto out;
+	if (iio_read_channel_processed(bat->isense, &isense_mv) >= 0 &&
+	    iio_read_channel_processed(bat->batadc, &bat_mv) >= 0)
+		path_ua = (isense_mv - bat_mv) * 1000000 / 56;
+	if (path_ua >= 100000) {
+		bat->current_ms = ms;
+		pr_notice("mt6357-battery: charger on %d ms and %d mA through it %d ms after USB power or boot\n",
+			  bat->start_ms, path_ua / 1000, ms);
+	} else if (ms < bat->start_ms + MT6357_START_WINDOW_MS) {
+		schedule_delayed_work(&bat->start_work, msecs_to_jiffies(10));
+	}
+out:
+	mutex_unlock(&bat->charge_lock);
+}
+
+/* When the safety loop looks again. Caller holds charge_lock. @had_config: config_valid before this pass. */
+static unsigned long mt6357_next_pass(struct mt6357_battery *bat, bool had_config)
+{
+	const struct mt6357_charge_sample *s = &bat->last_sample;
+	bool wanted = s->valid && s->online && bat->charge_auto && !bat->hw_on && !vortex_v3_charge_killed();
+
+	/* The USB state changed during this pass, or the limits have just been verified, which was all that was missing. */
+	if (bat->sampled_usb_generation != (u32)(mt6357_usb_snapshot() >> 32) ||
+	    (wanted && !had_config && bat->config_valid))
+		return 0;
+	/* Just plugged in and the supply not up to its voltage yet. */
+	if (wanted && !bat->source_valid && bat->start_ms < 0 &&
+	    ktime_ms_delta(ktime_get_boottime(), bat->power_at) < MT6357_START_WINDOW_MS)
+		return msecs_to_jiffies(MT6357_START_RETRY_MS);
+	return msecs_to_jiffies(1000);
+}
+
 static void mt6357_charge_worker(struct work_struct *work)
 {
 	struct mt6357_battery *bat = container_of(
@@ -1651,7 +1708,13 @@ static void mt6357_charge_worker(struct work_struct *work)
 	}
 
 	if (bat->monitoring) {
+		bool had_config = bat->config_valid;
+
 		bat->blockers = mt6357_evaluate_hardware(bat);
+		if (bat->hw_on && bat->start_ms < 0) {
+			bat->start_ms = ktime_ms_delta(ktime_get_boottime(), bat->power_at);
+			schedule_delayed_work(&bat->start_work, msecs_to_jiffies(10));
+		}
 		bat->sample_count++;
 		mt6357_soc_save(bat);
 
@@ -1694,14 +1757,8 @@ static void mt6357_charge_worker(struct work_struct *work)
 					mt6357_charger_disable(bat);
 		}
 
-		/*
-		 * Retry immediately if USB state changed during evaluation.
-		 * Do not postpone an already queued USB notification.
-		 */
-		schedule_delayed_work(&bat->charge_work,
-			bat->sampled_usb_generation !=
-				(u32)(mt6357_usb_snapshot() >> 32) ?
-			0 : msecs_to_jiffies(1000));
+		/* Does not postpone an already queued USB notification. */
+		schedule_delayed_work(&bat->charge_work, mt6357_next_pass(bat, had_config));
 	}
 
 	mutex_unlock(&bat->charge_lock);
@@ -1717,9 +1774,10 @@ static irqreturn_t mt6357_charger_irq(int irq, void *data)
 
 	mutex_lock(&bat->charge_lock);
 
-	if (irq == bat->chrdet_irq)
+	if (irq == bat->chrdet_irq) {
 		bat->chrdet_irq_count++;
-	else if (irq == bat->vbus_ov_irq)
+		mt6357_power_arrived(bat, ktime_get_boottime());
+	} else if (irq == bat->vbus_ov_irq)
 		bat->vbus_ov_irq_count++;
 	else if (irq == bat->watchdog_irq) {
 		bat->watchdog_irq_count++;
@@ -2213,6 +2271,7 @@ static void mt6357_monitor_stop(struct mt6357_battery *bat)
 
 	cancel_delayed_work_sync(&bat->wdt_cut_work);
 	cancel_delayed_work_sync(&bat->charge_work);
+	cancel_delayed_work_sync(&bat->start_work);
 
 	mutex_lock(&bat->charge_lock);
 	bat->control_error = mt6357_charger_disable(bat);
@@ -2928,7 +2987,8 @@ static ssize_t charge_status_show(struct device *dev, struct device_attribute *a
 		"state=%s\nkilled=%d\nkill_stored=%d\nkill_reason=%s\nabnormal_after_kill=%s\nlast_reset=%s\n"
 		"auto=%d\nvalid=%d\nusb=%d\nsource=%s\ncharger_on=%d\nvbat_uv=%d\ngauge_ua=%d\npath_ua=%d\ntemp_0p1c=%d\nvbus_uv=%d\n"
 		"cv_selector=%u\njeita_zone=%d\ncharge_sec=%u\ntopoff_sec=%u\nfull_reason=%s\nsag_count=%lu\n"
-		"unplug_events=%lu\nwatchdog_expiries=%lu\npasses=%lu\npass_age_sec=%lld\ntemp_limit_0p1c=%d\n",
+		"unplug_events=%lu\nwatchdog_expiries=%lu\npasses=%lu\npass_age_sec=%lld\ntemp_limit_0p1c=%d\n"
+		"start_ms=%d\ncurrent_ms=%d\n",
 		mt6357_state_name(bat, now_sec), vortex_v3_charge_killed(), vortex_v3_charge_kill_stored(),
 		bat->trip == VORTEX_TRIP_NONE && vortex_v3_charge_killed() ?
 			"kept_from_before_restart" : mt6357_trip_names[bat->trip],
@@ -2940,7 +3000,8 @@ static ssize_t charge_status_show(struct device *dev, struct device_attribute *a
 		bat->vl_ctx.batfull_reason == MT6357_VL_FULL_NORMAL_CURRENT ? "current" :
 		bat->vl_ctx.batfull_reason == MT6357_VL_FULL_TOPOFF_TIMEOUT ? "time" : "none",
 		bat->sag_count, bat->chrdet_irq_count, bat->watchdog_irq_count, bat->sample_count,
-		(long long)(now_sec - bat->shadow_last_sec), bat->guard_temp_limit_0p1c);
+		(long long)(now_sec - bat->shadow_last_sec), bat->guard_temp_limit_0p1c,
+		bat->start_ms, bat->current_ms);
 	mutex_unlock(&bat->charge_lock);
 	return len;
 }
@@ -3308,6 +3369,9 @@ static int mt6357_battery_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&bat->wdt_cut_work, mt6357_wdt_cut_worker);
 	INIT_DELAYED_WORK(&bat->charge_work,
 		mt6357_charge_worker);
+	INIT_DELAYED_WORK(&bat->start_work, mt6357_start_worker);
+	mt6357_power_arrived(bat, 0);	/* counted from the start of the kernel */
+	mt6357_vl_init(&bat->vl_ctx);	/* without it the temperature zone starts below 0 C */
 
 	bat->candidate_selector = -1;
 
@@ -3416,7 +3480,10 @@ static int mt6357_battery_suspend(struct device *dev)
 
 static int mt6357_battery_resume(struct device *dev)
 {
-	mt6357_monitor_start(dev_get_drvdata(dev));
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+
+	mt6357_power_arrived(bat, ktime_get_boottime());
+	mt6357_monitor_start(bat);
 	return 0;
 }
 

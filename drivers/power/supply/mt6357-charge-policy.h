@@ -101,19 +101,27 @@ static inline int mt6357_usb_source_eligible(
 		s->vbus_uv <= 5500000;
 }
 
-/* A host sets the phone up within a few seconds of a connection; a wall charger, or a computer asleep, never does. */
-#define MT6357_PLAIN_CHARGER_SEC	15
 #define MT6357_PLAIN_CHARGER_MA		500
+/* A host sets the phone up within a few seconds of a connection; a source silent for longer is called a charger. */
+#define MT6357_PLAIN_CHARGER_SEC	15
 
 /*
- * Power on USB and no host that has set the phone up, for a while: a plain charger, or a computer that went to sleep or
- * dropped the phone and left the power on. Stock draws the same current from all of them, and waiting for the computer
- * could last all night.
+ * Power on USB and no host that has set the phone up: a plain charger, a computer that has not got round to it yet, or one
+ * that went to sleep or dropped the phone and left the power on. Stock draws the same current from all of them at once.
+ * A supply that cannot give it sags, and that pauses charging.
+ */
+static inline int mt6357_no_host(int online, int configured)
+{
+	return online && !configured;
+}
+
+/*
+ * The same for a while: only names the source.
  * @since: when the wait began, 0 when there is nothing to wait for; kept by the caller.
  */
 static inline int mt6357_plain_charger(long long *since, int online, int configured, long long now)
 {
-	if (!online || configured) {
+	if (!mt6357_no_host(online, configured)) {
 		*since = 0;
 		return 0;
 	}
