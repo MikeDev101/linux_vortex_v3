@@ -316,7 +316,9 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 				"androidboot.bootmode=",
 				"androidboot.bootreason=",
 				"androidboot.force_normal_boot=",
+				"androidboot.mode=",
 			};
+			const u32 *boot_tag;
 			int ki;
 
 			for (ki = 0; lk_args && len > 0 && ki < ARRAY_SIZE(keys); ki++) {
@@ -336,6 +338,35 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 					memcpy(boot_command_line + cur + 1, p, tlen);
 					boot_command_line[cur + 1 + tlen] = '\0';
 				}
+			}
+
+			/*
+			 * LK's boot mode, as the vendor kernel reads it: struct tag_bootmode
+			 * { size, tag, bootmode, boottype }, raw little-endian words, in
+			 * /chosen "atag,boot". Charging-only mode is 8 or 9 there. This
+			 * phone's LK passes 12 bytes: no boottype.
+			 */
+			boot_tag = node >= 0 ?
+				fdt_getprop(lk_fdt, node, "atag,boot", &len) : NULL;
+			if (boot_tag && len >= 3 * (int)sizeof(u32)) {
+				__le32 w[3];
+				char tok[32];
+				size_t tlen, cur;
+
+				memcpy(w, boot_tag, sizeof(w));
+				pr_notice("V3BOOT: LK atag,boot len=%d size=%08x tag=%08x bootmode=%u\n",
+					  len, le32_to_cpu(w[0]), le32_to_cpu(w[1]),
+					  le32_to_cpu(w[2]));
+				tlen = scnprintf(tok, sizeof(tok), "vortex.lk_bootmode=%u",
+						 le32_to_cpu(w[2]));
+				cur = strlen(boot_command_line);
+				if (le32_to_cpu(w[2]) < 1000 &&
+				    cur + 1 + tlen + 1 < COMMAND_LINE_SIZE) {
+					boot_command_line[cur] = ' ';
+					memcpy(boot_command_line + cur + 1, tok, tlen + 1);
+				}
+			} else {
+				pr_notice("V3BOOT: LK atag,boot absent or short (len=%d)\n", boot_tag ? len : -1);
 			}
 		}
 		if (lk_fdt)
