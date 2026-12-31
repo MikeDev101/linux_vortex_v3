@@ -28,6 +28,9 @@
 #define MT6357_CHR_CON2		0x0b8c
 #define MT6357_CHR_CON9		0x0b9a
 #define MT6357_BATON_ANA_CON0	0x0e08
+#define MT6357_TOP_RST_MISC	0x014c
+#define MT6357_RG_WDTRSTB_EN	BIT(0)
+#define MT6357_RG_WDTRSTB_DEB	BIT(5)
 
 #define MT6357_CHRDET		BIT(4)
 #define MT6357_CHR_EN		BIT(12)
@@ -1732,6 +1735,70 @@ static ssize_t chrwdt_cutoff_test_store(struct device *dev,
 
 static DEVICE_ATTR_RW(chrwdt_cutoff_test);
 
+/*
+ * PMIC reset on AP watchdog (datasheet 3.2.13.2, TOP_RST_MISC 0x014c).
+ *
+ * With RG_WDTRSTB_EN set, a WDTRSTB pulse from the AP resets every PMIC
+ * module to its initial state, and CHR_CON1 resets to 0x0104 (CHR_EN=0).
+ * Combined with mtk_wdt.vortex_exrst=1, a hung kernel whose SoC watchdog
+ * bites therefore also stops charging, independently of CHRWDT.
+ *
+ * Off by default and enabled only at runtime through this attribute, so a
+ * wrong board assumption costs one reboot rather than a boot loop: the bit
+ * resets to 0 with the PMIC. Writing 0 restores the reset default.
+ */
+static ssize_t pmic_wdtrstb_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
+
+	ret = regmap_read(bat->regmap, MT6357_TOP_RST_MISC, &val);
+	if (ret)
+		return ret;
+
+	return sysfs_emit(buf, "top_rst_misc=0x%04x\nwdtrstb_en=%u\nwdtrstb_deb=%u\n",
+			  val, (val & MT6357_RG_WDTRSTB_EN) ? 1U : 0U,
+			  (val & MT6357_RG_WDTRSTB_DEB) ? 1U : 0U);
+}
+
+static ssize_t pmic_wdtrstb_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	unsigned int want, val;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	/* Debounce (1.6 ms) keeps a glitch on the pin from resetting the PMIC. */
+	want = enable ? (MT6357_RG_WDTRSTB_EN | MT6357_RG_WDTRSTB_DEB) : 0;
+
+	mutex_lock(&bat->charge_lock);
+	ret = regmap_update_bits(bat->regmap, MT6357_TOP_RST_MISC,
+				 MT6357_RG_WDTRSTB_EN | MT6357_RG_WDTRSTB_DEB,
+				 want);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_TOP_RST_MISC, &val);
+	if (!ret && (val & (MT6357_RG_WDTRSTB_EN | MT6357_RG_WDTRSTB_DEB)) != want)
+		ret = -EIO;
+	mutex_unlock(&bat->charge_lock);
+
+	if (ret)
+		return ret;
+
+	dev_info(dev, "PMIC reset on AP watchdog %s (TOP_RST_MISC=0x%04x)\n",
+		 enable ? "enabled" : "disabled", val);
+	return count;
+}
+
+static DEVICE_ATTR_RW(pmic_wdtrstb);
+
 static void mt6357_monitor_stop(struct mt6357_battery *bat)
 {
 	unsigned long flags;
@@ -2463,6 +2530,7 @@ static struct attribute *mt6357_battery_attrs[] = {
 	&dev_attr_charger_config.attr,
 	&dev_attr_charger_hw.attr,
 	&dev_attr_chrwdt_cutoff_test.attr,
+	&dev_attr_pmic_wdtrstb.attr,
 	NULL,
 };
 

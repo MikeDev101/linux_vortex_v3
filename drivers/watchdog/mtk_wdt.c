@@ -71,6 +71,7 @@
 #define MT7988_TOPRGU_SW_RST_NUM	24
 
 static bool nowayout = WATCHDOG_NOWAYOUT;
+static bool vortex_exrst;
 static unsigned int timeout;
 
 struct mtk_wdt_dev {
@@ -369,6 +370,13 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 		reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_DUAL_EN);
 	if (mtk_wdt->disable_wdt_extrst)
 		reg &= ~WDT_MODE_EXRST_EN;
+	/*
+	 * Vortex V3: also pulse WDTRSTB to the MT6357 on a bite. The PMIC acts
+	 * on it only when its RG_WDTRSTB_EN is set (mt6357-battery
+	 * pmic_wdtrstb), and then resets, which turns the charger off.
+	 */
+	if (mtk_wdt->vortex_restart && vortex_exrst)
+		reg |= WDT_MODE_EXRST_EN;
 	if (mtk_wdt->reset_by_toprgu)
 		reg |= WDT_MODE_CNT_SEL;
 	reg |= (WDT_MODE_EN | WDT_MODE_KEY);
@@ -574,6 +582,10 @@ MODULE_PARM_DESC(timeout, "Watchdog heartbeat in seconds");
 module_param(nowayout, bool, 0);
 MODULE_PARM_DESC(nowayout, "Watchdog cannot be stopped once started (default="
 			__MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
+
+module_param(vortex_exrst, bool, 0644);
+MODULE_PARM_DESC(vortex_exrst,
+		 "Vortex V3: pulse WDTRSTB to the PMIC when the watchdog bites (default=0)");
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Matthias Brugger <matthias.bgg@gmail.com>");
