@@ -11,6 +11,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
 #include <linux/mfd/mt6397/rtc.h>
@@ -244,6 +245,39 @@ static const struct rtc_class_ops mtk_rtc_ops = {
 	.set_alarm  = mtk_rtc_set_alarm,
 };
 
+static int mtk_rtc_reboot_notifier(struct notifier_block *nb,
+				   unsigned long action, void *data)
+{
+	struct mt6397_rtc *rtc = container_of(nb, struct mt6397_rtc, reboot_nb);
+	const char *cmd = data;
+	unsigned int val = 0;
+	int ret;
+
+	if (action != SYS_RESTART)
+		return NOTIFY_DONE;
+
+	if (cmd && (!strcmp(cmd, "bootloader") || !strcmp(cmd, "fastboot")))
+		val = RTC_PDN1_FAST_BOOT;
+	else if (cmd && !strcmp(cmd, "recovery"))
+		val = 0x0010; /* MT6357 RTC_PDN1_RECOVERY_MASK (0x0030) bit */
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
+				 RTC_PDN1_FAST_BOOT | 0x0030, val);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+
+	if (ret)
+		dev_err(rtc->rtc_dev->dev.parent,
+			"Failed to update RTC_PDN1 reboot flag: %d\n", ret);
+	else if (val)
+		dev_info(rtc->rtc_dev->dev.parent,
+			 "Set RTC_PDN1 reboot flag 0x%04x for '%s'\n", val, cmd);
+
+	return NOTIFY_DONE;
+}
+
 static int mtk_rtc_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -293,6 +327,11 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 	rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
 	rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
 	rtc->rtc_dev->set_start_time = true;
+
+	rtc->reboot_nb.notifier_call = mtk_rtc_reboot_notifier;
+	ret = devm_register_reboot_notifier(&pdev->dev, &rtc->reboot_nb);
+	if (ret)
+		dev_warn(&pdev->dev, "Failed to register reboot notifier: %d\n", ret);
 
 	return devm_rtc_register_device(rtc->rtc_dev);
 }
