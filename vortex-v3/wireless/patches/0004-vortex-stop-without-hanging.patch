@@ -1,0 +1,75 @@
+diff --git a/conn_soc/core/include/stp_core.h b/conn_soc/core/include/stp_core.h
+index eaa5ce7..169c57f 100644
+--- a/conn_soc/core/include/stp_core.h
++++ b/conn_soc/core/include/stp_core.h
+@@ -606,6 +606,7 @@ extern INT32 mtk_wcn_stp_coredump_flag_get(VOID);
+ extern INT32 mtk_wcn_stp_notify_sleep_for_thermal(void);
+ 
+ extern INT32 mtk_wcn_stp_set_wmt_last_close(UINT32 value);
++extern MTK_WCN_BOOL mtk_wcn_stp_is_wmt_last_close(VOID);
+ 
+ /*stp btif API declared*/
+ extern INT32 mtk_wcn_stp_open_btif(VOID);
+diff --git a/conn_soc/core/stp_core.c b/conn_soc/core/stp_core.c
+index 046af2a..2d5ac9b 100644
+--- a/conn_soc/core/stp_core.c
++++ b/conn_soc/core/stp_core.c
+@@ -2389,6 +2389,12 @@ INT32 mtk_wcn_stp_set_wmt_last_close(UINT32 value)
+ 	return 0;
+ }
+ 
++/* The launcher has ended: STP drops what is sent, but reports it as sent */
++MTK_WCN_BOOL mtk_wcn_stp_is_wmt_last_close(VOID)
++{
++	return STP_WMT_LAST_CLOSE(stp_core_ctx) != 0;
++}
++
+ /*****************************************************************************
+ * FUNCTION
+ *  mtk_wcn_stp_send_data
+diff --git a/conn_soc/linux/pri/wmt_idc.c b/conn_soc/linux/pri/wmt_idc.c
+index 20f9a02..083d63d 100644
+--- a/conn_soc/linux/pri/wmt_idc.c
++++ b/conn_soc/linux/pri/wmt_idc.c
+@@ -4,6 +4,7 @@
+ #include <linux/unaligned.h>
+ #include "wmt_lib.h"
+ #include "wmt_idc.h"
++#include "stp_core.h"
+ #if CFG_WMT_LTE_COEX_HANDLING
+ static bool wmt_idc_registered;
+ 
+@@ -13,7 +14,9 @@ INT32 wmt_idc_msg_from_lte_handing(ipc_ilm_t *ilm)
+ 	    ilm->local_para_ptr->msg_len < sizeof(local_para_struct) ||
+ 	    ilm->local_para_ptr->msg_len > 1200 + sizeof(local_para_struct))
+ 		return -EINVAL;
+-	if (!mtk_wcn_stp_is_ready())
++	/* After the launcher has ended STP drops the command and no answer
++	 * comes: each message would hold up the WMT thread for 20 s. */
++	if (!mtk_wcn_stp_is_ready() || mtk_wcn_stp_is_wmt_last_close())
+ 		return -EHOSTDOWN;
+ 	if (!wmt_lib_handle_idc_msg(ilm))
+ 		return -EIO;
+diff --git a/wlan/os/linux/gl_init.c b/wlan/os/linux/gl_init.c
+index 3c26f19..de83079 100644
+--- a/wlan/os/linux/gl_init.c
++++ b/wlan/os/linux/gl_init.c
+@@ -3607,13 +3607,16 @@ static VOID exitWlan(void)
+ #if CFG_CHIP_RESET_SUPPORT
+ 	glResetUninit();
+ #endif
++	/* First take down an interface that is still there (Wi-Fi was not
++	 * switched off): wiphy_unregister() waits, unkillable, until every
++	 * interface is closed. */
++	glUnregisterBus(wlanRemove);
++
+ 	destroyWirelessDevice();
+ #if CFG_ENABLE_WIFI_DIRECT
+ 	glP2pDestroyWirelessDevice();
+ #endif
+ 
+-	glUnregisterBus(wlanRemove);
+-
+ 	/* free pre-allocated memory */
+ 	kalUninitIOBuffer();
+ 

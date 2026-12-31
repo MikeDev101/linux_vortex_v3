@@ -36,7 +36,7 @@ This is an independent project. It is not made or supported by Vortex or MediaTe
 | Battery level and charging | Works, with a safety loop in the kernel |
 | Speaker, earpiece, microphone, call audio | Works |
 | Modem | Calls over LTE and Wi-Fi, texts and mobile data; needs separate programs outside the kernel |
-| Wi-Fi, hotspot, Bluetooth | Works, from modules built outside the kernel tree |
+| Wi-Fi, hotspot, Bluetooth | Works, from modules built after the kernel |
 | Camera | Photos and live preview; no video recording |
 | Graphics chip | Works for chosen programs; not every test passes |
 | Processor sleep states | Works |
@@ -50,17 +50,19 @@ This is an independent project. It is not made or supported by Vortex or MediaTe
 | Drivers and changes, by area | the commits after v6.18.67 |
 | Modem driver, `vortex_ccci` | `drivers/net/wwan/vortex-ccci/` |
 | Device trees | `arch/arm64/boot/dts/mediatek/vortex-v3/` |
+| Wi-Fi and Bluetooth modules | [`vortex-v3/wireless/`](vortex-v3/wireless/README.md) |
 | Kernel configuration | `arch/arm64/configs/vortex_v3_defconfig` |
 
 Not here:
 
-- **The Wi-Fi and Bluetooth modules.** They are built outside the kernel tree, and many of their source files carry no
-  license notice. They follow once that is settled.
+- **The base source of the Wi-Fi modules.** Many of its files carry no license notice, so the build fetches it from
+  [its own repository](https://github.com/pminervini/mt6750-connsys) and applies the patches that are here.
 - **Firmware, stock images, calibration data, or anything read from a phone.** Wi-Fi, Bluetooth and modem firmware must
   come from your own phone. The start-up commands of the outer screen, a small file that driver loads as firmware, are
   left out too.
-- **The start-up files (initramfs) and the tool that packs a boot image.** They are still in the private development
-  repository. The interface and services will have a repository of their own.
+- **The start-up files (initramfs) and the tool that packs a boot image.** They are in
+  [flip-debian-v3](https://github.com/MikeDev101/flip-debian-v3), with the interface and services. The script that joins
+  them with this kernel is not published yet.
 
 ## Building
 
@@ -73,6 +75,12 @@ make vortex_v3_defconfig
 dtc -I dts -O dtb -i arch/arm64/boot/dts/mediatek/vortex-v3 \
     -o arch/arm64/boot/vortex-v3-arm64.dtb arch/arm64/boot/dts/mediatek/vortex-v3/vortex-v3.dts
 make -j"$(nproc)" Image.gz modules
+```
+
+Then the Wi-Fi and Bluetooth modules (the kernel's build folder, then a folder for the result):
+
+```sh
+vortex-v3/wireless/build.sh . ../vortex-v3-wireless
 ```
 
 This gives a kernel, not something to flash: a boot image for the phone also needs the parts named above.

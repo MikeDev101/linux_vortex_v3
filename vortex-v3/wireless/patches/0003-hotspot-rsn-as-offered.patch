@@ -1,0 +1,107 @@
+diff --git a/wlan/include/mgmt/p2p_fsm.h b/wlan/include/mgmt/p2p_fsm.h
+index 2541e1d..8aa7d81 100644
+--- a/wlan/include/mgmt/p2p_fsm.h
++++ b/wlan/include/mgmt/p2p_fsm.h
+@@ -1696,6 +1696,12 @@ struct _P2P_SPECIFIC_BSS_INFO_T {
+ 
+ 	UINT_16 u2WpaIeLen;
+ 	UINT_8 aucWpaIeBuffer[ELEM_HDR_LEN + ELEM_MAX_LEN_WPA];
++
++	/* The RSN IE user space put in the beacon. A client compares it with the one in handshake message 3
++	 * and leaves when they differ, so it is sent as given. */
++	UINT_16 u2RsnIeLen;
++	UINT_8 aucRsnIeBuffer[ELEM_HDR_LEN + ELEM_MAX_LEN_RSN];
++	BOOLEAN fgIsPskSha256;	/* it offers PSK with SHA-256 */
+ };
+ 
+ typedef struct _MSG_P2P_DEVICE_DISCOVER_T {
+diff --git a/wlan/include/mgmt/rsn.h b/wlan/include/mgmt/rsn.h
+index 20ab142..178da44 100644
+--- a/wlan/include/mgmt/rsn.h
++++ b/wlan/include/mgmt/rsn.h
+@@ -131,9 +131,9 @@
+ #define RSN_AKM_SUITE_NONE              0x00AC0F00
+ #define RSN_AKM_SUITE_802_1X            0x01AC0F00
+ #define RSN_AKM_SUITE_PSK               0x02AC0F00
++#define RSN_AKM_SUITE_PSK_SHA256        0x06AC0F00
+ #if CFG_SUPPORT_802_11W
+ #define RSN_AKM_SUITE_802_1X_SHA256     0x05AC0F00
+-#define RSN_AKM_SUITE_PSK_SHA256        0x06AC0F00
+ #endif
+ 
+ #define WPA_AKM_SUITE_NONE              0x00F25000
+diff --git a/wlan/mgmt/p2p_func.c b/wlan/mgmt/p2p_func.c
+index 5d7c4e7..a15c5a3 100644
+--- a/wlan/mgmt/p2p_func.c
++++ b/wlan/mgmt/p2p_func.c
+@@ -268,6 +268,8 @@ p2pFuncSwitchOPMode(IN P_ADAPTER_T prAdapter,
+ 			switch (eOpMode) {
+ 			case OP_MODE_INFRASTRUCTURE:
+ 				DBGLOG(P2P, TRACE, "p2pFuncSwitchOPMode: Switch to Client.\n");
++				/* the association request carries the client's own RSN IE */
++				prAdapter->rWifiVar.prP2pSpecificBssInfo->u2RsnIeLen = 0;
+ 			case OP_MODE_ACCESS_POINT:
+ /* if (!IS_BSS_ACTIVE(prP2pBssInfo)) { */
+ /* SET_NET_ACTIVE(prAdapter, NETWORK_TYPE_P2P_INDEX); */
+@@ -2145,6 +2147,8 @@ p2pFuncParseBeaconContent(IN P_ADAPTER_T prAdapter,
+ 
+ 		prP2pSpecificBssInfo = prAdapter->rWifiVar.prP2pSpecificBssInfo;
+ 		prP2pSpecificBssInfo->u2AttributeLen = 0;
++		prP2pSpecificBssInfo->u2RsnIeLen = 0;
++		prP2pSpecificBssInfo->fgIsPskSha256 = FALSE;
+ 
+ 		ASSERT_BREAK(pucIEInfo != NULL);
+ 
+@@ -2305,6 +2309,18 @@ p2pFuncParseBeaconContent(IN P_ADAPTER_T prAdapter,
+ 						prP2pBssInfo->u4RsnSelectedPairwiseCipher = RSN_CIPHER_SUITE_CCMP;
+ 						prP2pBssInfo->u4RsnSelectedAKMSuite = RSN_AKM_SUITE_PSK;
+ 						prP2pBssInfo->u2RsnSelectedCapInfo = rRsnIe.u2RsnCap;
++
++						if (IE_SIZE(pucIE) <= sizeof(prP2pSpecificBssInfo->aucRsnIeBuffer)) {
++							UINT_32 i;
++
++							kalMemCopy(prP2pSpecificBssInfo->aucRsnIeBuffer, pucIE,
++								   IE_SIZE(pucIE));
++							prP2pSpecificBssInfo->u2RsnIeLen = IE_SIZE(pucIE);
++							for (i = 0; i < rRsnIe.u4AuthKeyMgtSuiteCount; i++)
++								if (rRsnIe.au4AuthKeyMgtSuite[i] ==
++								    RSN_AKM_SUITE_PSK_SHA256)
++									prP2pSpecificBssInfo->fgIsPskSha256 = TRUE;
++						}
+ 					}
+ 				}
+ 				break;
+diff --git a/wlan/mgmt/rsn.c b/wlan/mgmt/rsn.c
+index 8d4b020..e4f0f3a 100644
+--- a/wlan/mgmt/rsn.c
++++ b/wlan/mgmt/rsn.c
+@@ -1382,6 +1382,17 @@ VOID rsnGenerateRSNIE(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo)
+ 		   (eNetworkId == NETWORK_TYPE_AIS_INDEX /* prCurrentBss->fgIERSN */  &&
+ 		    ((prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2) ||
+ 		     (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_PSK)))) {
++#if CFG_ENABLE_WIFI_DIRECT
++		if (eNetworkId == NETWORK_TYPE_P2P_INDEX) {
++			P_P2P_SPECIFIC_BSS_INFO_T prP2pInfo = prAdapter->rWifiVar.prP2pSpecificBssInfo;
++
++			if (prP2pInfo->u2RsnIeLen != 0) {
++				kalMemCopy(pucBuffer, prP2pInfo->aucRsnIeBuffer, prP2pInfo->u2RsnIeLen);
++				prMsduInfo->u2FrameLength += prP2pInfo->u2RsnIeLen;
++				return;
++			}
++		}
++#endif
+ 		/* Construct a RSN IE for association request frame. */
+ 		RSN_IE(pucBuffer)->ucElemId = ELEM_ID_RSN;
+ 		RSN_IE(pucBuffer)->ucLength = ELEM_ID_RSN_LEN_FIXED;
+@@ -1542,7 +1553,10 @@ void rsnParserCheckForRSNCCMPPSK(P_ADAPTER_T prAdapter, P_RSN_INFO_ELEM_T prIe,
+ 			*pu2StatusCode = STATUS_CODE_INVALID_GROUP_CIPHER;
+ 			return;
+ 		}
+-		if ((rRsnIe.u4AuthKeyMgtSuiteCount != 1) || (rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_PSK)) {
++		if ((rRsnIe.u4AuthKeyMgtSuiteCount != 1) ||
++		    (rRsnIe.au4AuthKeyMgtSuite[0] != RSN_AKM_SUITE_PSK &&
++		     !(rRsnIe.au4AuthKeyMgtSuite[0] == RSN_AKM_SUITE_PSK_SHA256 &&
++		       prAdapter->rWifiVar.prP2pSpecificBssInfo->fgIsPskSha256))) {
+ 			*pu2StatusCode = STATUS_CODE_INVALID_AKMP;
+ 			return;
+ 		}
