@@ -28,6 +28,9 @@
 #define AFE_CONN_24BIT		0x006c
 #define AFE_CONN9		0x0440
 #define AFE_CONN10		0x0444
+#define AFE_CONN17		0x0460
+#define AFE_CONN18		0x0464
+#define PCM2_INTF_CON		0x053c
 #define AFE_MEMIF_HD_MODE	0x03f8
 #define AFE_MEMIF_HDALIGN	0x03fc
 #define AFE_DL1_BASE		0x0040
@@ -69,7 +72,101 @@ struct mt6739_vortex_audio {
 	bool ul_active;
 	unsigned int next_source;
 	unsigned int playback_source;
+	bool modem_voice;
+	unsigned int capture_source;
 };
+
+/*
+ * Calls: the modem's speech DSP talks PCM over the AFE's PCM2 interface (vendor MODEM_1 uses PCM2_INTF_CON),
+ * slave, async FIFO, mode B, 16-bit, at 16 kHz (the rate the phone asks for in speech on). Vendor
+ * mtk-soc-pcm-voice-md1.c: modem in (I14) to the DAC (O03, O04), ADC (I03, I04) to modem out (O17, O18). The ADDA
+ * paths themselves run while a DL1 playback and a VUL capture stream at 16 kHz are open, which also power the codec.
+ */
+#define PCM2_VOICE_16K		(BIT(6) | (1 << 3) | (3 << 1))
+
+static int mt6739_voice_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct mt6739_vortex_audio *aud = snd_soc_card_get_drvdata(card);
+
+	value->value.integer.value[0] = READ_ONCE(aud->modem_voice);
+	return 0;
+}
+
+static void mt6739_afe_enable(struct mt6739_vortex_audio *aud)
+{
+	bool on = aud->dl_active || aud->ul_active || aud->modem_voice;
+
+	/* Shared AFE and ADDA stay enabled until every user has stopped. */
+	regmap_update_bits(aud->regmap, AFE_DAC_CON0, BIT(0), on ? BIT(0) : 0);
+	regmap_update_bits(aud->regmap, AFE_ADDA_UL_DL_CON0, BIT(0), on ? BIT(0) : 0);
+}
+
+static int mt6739_voice_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct mt6739_vortex_audio *aud = snd_soc_card_get_drvdata(card);
+	bool on = value->value.integer.value[0];
+	unsigned long flags;
+	int ret;
+
+	if (on == READ_ONCE(aud->modem_voice))
+		return 0;
+	if (on) {
+		ret = pm_runtime_resume_and_get(aud->dev);
+		if (ret < 0)
+			return ret;
+	}
+	spin_lock_irqsave(&aud->trigger_lock, flags);
+	aud->modem_voice = on;
+	regmap_update_bits(aud->regmap, AFE_CONN3, BIT(14), on ? BIT(14) : 0);
+	regmap_update_bits(aud->regmap, AFE_CONN4, BIT(14), on ? BIT(14) : 0);
+	regmap_update_bits(aud->regmap, AFE_CONN17, BIT(3), on ? BIT(3) : 0);
+	regmap_update_bits(aud->regmap, AFE_CONN18, BIT(4), on ? BIT(4) : 0);
+	if (on) {
+		regmap_write(aud->regmap, PCM2_INTF_CON, PCM2_VOICE_16K);
+		regmap_update_bits(aud->regmap, PCM2_INTF_CON, BIT(0), BIT(0));
+	} else {
+		regmap_write(aud->regmap, PCM2_INTF_CON, 0);
+	}
+	mt6739_afe_enable(aud);
+	spin_unlock_irqrestore(&aud->trigger_lock, flags);
+	if (!on)
+		pm_runtime_put_sync(aud->dev);
+	dev_info(aud->dev, "modem voice %s\n", on ? "on" : "off");
+	return 1;
+}
+
+/* What the VUL capture records: the microphone (ADC, I03/I04) or the modem's downlink (I14, the far end of a call) */
+static const char * const mt6739_capture_text[] = { "ADC", "Modem Downlink" };
+static SOC_ENUM_SINGLE_EXT_DECL(mt6739_capture_enum, mt6739_capture_text);
+
+static int mt6739_capture_get(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct mt6739_vortex_audio *aud = snd_soc_card_get_drvdata(card);
+
+	value->value.enumerated.item[0] = READ_ONCE(aud->capture_source);
+	return 0;
+}
+
+static int mt6739_capture_put(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_value *value)
+{
+	struct snd_soc_card *card = snd_kcontrol_chip(kcontrol);
+	struct mt6739_vortex_audio *aud = snd_soc_card_get_drvdata(card);
+	unsigned int source = value->value.enumerated.item[0];
+
+	if (source >= ARRAY_SIZE(mt6739_capture_text))
+		return -EINVAL;
+	if (source == READ_ONCE(aud->capture_source))
+		return 0;
+	WRITE_ONCE(aud->capture_source, source);
+	return 1;
+}
 
 /* Vendor mt6739-sound.c:set_chip_sine_gen_enable(): protocol-independent
  * injection at I05/I06 or directly at O03/O04. Selected for the next stream;
@@ -291,8 +388,13 @@ static int mt6739_pcm_hw_params(struct snd_soc_component *comp,
 			      params_rate(params) == 16000 ? 1 : 0) << 17);
 		regmap_update_bits(aud->regmap, AFE_ADDA_MTKAIF_RX_CFG0, BIT(0), 0);
 		regmap_update_bits(aud->regmap, AFE_CONN_24BIT, BIT(9) | BIT(10), 0);
-		regmap_update_bits(aud->regmap, AFE_CONN9, BIT(3), BIT(3));
-		regmap_update_bits(aud->regmap, AFE_CONN10, BIT(4), BIT(4));
+		if (READ_ONCE(aud->capture_source)) {
+			regmap_update_bits(aud->regmap, AFE_CONN9, BIT(3) | BIT(14), BIT(14));
+			regmap_update_bits(aud->regmap, AFE_CONN10, BIT(4) | BIT(14), BIT(14));
+		} else {
+			regmap_update_bits(aud->regmap, AFE_CONN9, BIT(3) | BIT(14), BIT(3));
+			regmap_update_bits(aud->regmap, AFE_CONN10, BIT(4) | BIT(14), BIT(4));
+		}
 	}
 	return 0;
 }
@@ -361,11 +463,7 @@ static int mt6739_pcm_trigger(struct snd_soc_component *comp,
 		regmap_update_bits(aud->regmap, AFE_IRQ_MCU_CON0,
 				   BIT(1), start ? BIT(1) : 0);
 	}
-	/* Shared AFE and ADDA stay enabled until both streams have stopped. */
-	regmap_update_bits(aud->regmap, AFE_DAC_CON0, BIT(0),
-			   aud->dl_active || aud->ul_active ? BIT(0) : 0);
-	regmap_update_bits(aud->regmap, AFE_ADDA_UL_DL_CON0, BIT(0),
-			   aud->dl_active || aud->ul_active ? BIT(0) : 0);
+	mt6739_afe_enable(aud);
 	spin_unlock_irqrestore(&aud->trigger_lock, flags);
 	return 0;
 }
@@ -455,6 +553,9 @@ static const struct snd_soc_dapm_route vortex_dapm_routes[] = {
 static const struct snd_kcontrol_new vortex_controls[] = {
 	SOC_ENUM_EXT("AFE Next Playback Source", mt6739_source_enum,
 		     mt6739_source_get, mt6739_source_put),
+	SOC_SINGLE_BOOL_EXT("Modem Voice Switch", 0, mt6739_voice_get, mt6739_voice_put),
+	SOC_ENUM_EXT("VUL Capture Source", mt6739_capture_enum,
+		     mt6739_capture_get, mt6739_capture_put),
 	SOC_DAPM_PIN_SWITCH("Speaker"),
 	SOC_DAPM_PIN_SWITCH("Earpiece"),
 	SOC_DAPM_PIN_SWITCH("Mic"),
