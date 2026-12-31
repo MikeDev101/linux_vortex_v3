@@ -1,3 +1,4 @@
+#include <linux/of.h>
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
  * MIPI Display Bus Interface (DBI) LCD controller support
@@ -449,6 +450,33 @@ void mipi_dbi_pipe_disable(struct drm_simple_display_pipe *pipe)
 	else
 		mipi_dbi_blank(dbidev);
 
+	/*
+	 * Vortex V3 uses inherited panel power rails. Explicitly
+	 * enter sleep before releasing the regulator references.
+	 */
+	if (dbidev->dbi.spi &&
+	    of_device_is_compatible(dbidev->dbi.spi->dev.of_node,
+				    "vortex,v3-outer-lcd")) {
+		struct mipi_dbi *dbi = &dbidev->dbi;
+		int ret;
+
+		ret = mipi_dbi_command(dbi, MIPI_DCS_SET_DISPLAY_OFF);
+		if (!ret) {
+			msleep(50);
+			ret = mipi_dbi_command(dbi,
+					       MIPI_DCS_ENTER_SLEEP_MODE);
+		}
+
+		if (!ret) {
+			msleep(120);
+			dev_info(dbidev->drm.dev,
+				 "V3OUTER: entered sleep\n");
+		} else {
+			dev_err(dbidev->drm.dev,
+				"V3OUTER: sleep failed: %d\n", ret);
+		}
+	}
+
 	if (dbidev->regulator)
 		regulator_disable(dbidev->regulator);
 	if (dbidev->io_regulator)
@@ -711,6 +739,19 @@ void mipi_dbi_hw_reset(struct mipi_dbi *dbi)
 {
 	if (!dbi->reset)
 		return;
+
+	/* Vortex V3 external LCD vendor reset timing. */
+	if (dbi->spi &&
+	    of_device_is_compatible(dbi->spi->dev.of_node,
+				    "vortex,v3-outer-lcd")) {
+		gpiod_set_value_cansleep(dbi->reset, 1);
+		msleep(10);
+		gpiod_set_value_cansleep(dbi->reset, 0);
+		msleep(50);
+		gpiod_set_value_cansleep(dbi->reset, 1);
+		msleep(15);
+		return;
+	}
 
 	gpiod_set_value_cansleep(dbi->reset, 0);
 	usleep_range(20, 1000);
