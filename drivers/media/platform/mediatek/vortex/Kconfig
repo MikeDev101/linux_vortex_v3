@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_VORTEX_CAMSV
+	tristate "Vortex V3 (MT6739) camera capture (SENINF + CAMSV)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on VIDEO_DEV && MEDIA_CONTROLLER && VIDEO_V4L2_SUBDEV_API && MFD_SYSCON
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_ASYNC
+	help
+	  Camera capture on the Vortex V3: the CSI-2 sensor on CSI0 through SENINF into CAMSV0 and memory,
+	  as a V4L2 video capture device in a media graph with the sensor subdev (SRGGB8 1600x1200).
+	  Module name: vortex-camsv.
