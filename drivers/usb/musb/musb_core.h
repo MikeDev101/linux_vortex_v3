@@ -290,6 +290,8 @@ struct musb {
 	struct delayed_work	deassert_reset_work;
 	struct delayed_work	finish_resume_work;
 	struct delayed_work	gadget_work;
+	struct work_struct	deferred_rx_work;
+	u16			deferred_rx;	/* endpoints, under lock */
 	u16			hwvers;
 
 	u16			intrrxe;

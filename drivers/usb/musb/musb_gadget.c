@@ -786,7 +786,18 @@ buffer_aint_mapped:
 }
 
 /*
- * Data ready for a request; called from IRQ
+ * Handle a received packet later, outside the caller's locks.
+ * Context: controller locked
+ */
+static void musb_defer_rx(struct musb *musb, u8 epnum)
+{
+	musb->deferred_rx |= BIT(epnum);
+	queue_work(system_highpri_wq, &musb->deferred_rx_work);
+}
+
+/*
+ * Data ready for a request; called from IRQ, and from musb_deferred_rx_work()
+ * for a packet whose interrupt came before there was a request for it
  */
 void musb_g_rx(struct musb *musb, u8 epnum)
 {
@@ -803,6 +814,15 @@ void musb_g_rx(struct musb *musb, u8 epnum)
 		musb_ep = &hw_ep->ep_in;
 	else
 		musb_ep = &hw_ep->ep_out;
+
+	/*
+	 * Another CPU has dropped the lock to give a request of this endpoint
+	 * back; what it queues meanwhile is not started by musb_gadget_queue().
+	 */
+	if (musb_ep->busy) {
+		musb_defer_rx(musb, epnum);
+		return;
+	}
 
 	musb_ep_select(mbase, epnum);
 
@@ -902,6 +922,27 @@ exit:
 #endif
 	/* Analyze request */
 	rxstate(musb, req);
+}
+
+static void musb_deferred_rx_work(struct work_struct *work)
+{
+	struct musb	*musb = container_of(work, struct musb, deferred_rx_work);
+	unsigned long	pending, flags;
+	unsigned int	epnum;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	pending = musb->deferred_rx;
+	musb->deferred_rx = 0;
+	for_each_set_bit(epnum, &pending, MUSB_C_NUM_EPS) {
+		struct musb_hw_ep	*hw_ep = &musb->endpoints[epnum];
+		struct musb_ep		*musb_ep = hw_ep->is_shared_fifo ?
+						&hw_ep->ep_in : &hw_ep->ep_out;
+
+		/* Disabled since: the packet went with the endpoint */
+		if (musb_ep->desc)
+			musb_g_rx(musb, epnum);
+	}
+	spin_unlock_irqrestore(&musb->lock, flags);
 }
 
 /* ------------------------------------------------------------ */
@@ -1162,18 +1203,20 @@ void musb_free_request(struct usb_ep *ep, struct usb_request *req)
  */
 void musb_ep_restart(struct musb *musb, struct musb_request *req)
 {
-	u16 csr;
 	void __iomem *epio = req->ep->hw_ep->regs;
 
 	trace_musb_req_start(req);
 	musb_ep_select(musb->mregs, req->epnum);
 	if (req->tx) {
 		txstate(musb, req);
-	} else {
-		csr = musb_readw(epio, MUSB_RXCSR);
-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-		musb_writew(epio, MUSB_RXCSR, csr);
-		musb_writew(epio, MUSB_RXCSR, csr);
+	} else if (musb_readw(epio, MUSB_RXCSR) & MUSB_RXCSR_RXPKTRDY) {
+		/*
+		 * The host sent this packet before the request was queued and
+		 * has its acknowledge, so it must not be flushed. Its interrupt
+		 * has passed. Not handled here: usb_ep_queue() must not call
+		 * ->complete().
+		 */
+		musb_defer_rx(musb, req->epnum);
 	}
 }
 
@@ -1795,6 +1838,7 @@ int musb_gadget_setup(struct musb *musb)
 	/* don't support otg protocols */
 	musb->g.is_otg = 0;
 	INIT_DELAYED_WORK(&musb->gadget_work, musb_gadget_work);
+	INIT_WORK(&musb->deferred_rx_work, musb_deferred_rx_work);
 	musb_g_init_endpoints(musb);
 
 	musb->is_active = 0;
@@ -1818,6 +1862,7 @@ void musb_gadget_cleanup(struct musb *musb)
 
 	cancel_delayed_work_sync(&musb->gadget_work);
 	usb_del_gadget_udc(&musb->g);
+	cancel_work_sync(&musb->deferred_rx_work);
 }
 
 /*
