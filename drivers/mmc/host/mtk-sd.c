@@ -551,6 +551,16 @@ static const struct mtk_mmc_compatible mt2712_compat = {
 	.support_64g = true,
 };
 
+static const struct mtk_mmc_compatible mt6739_compat = {
+	.clk_div_bits = 12,
+	.pad_tune_reg = MSDC_PAD_TUNE0,
+	.async_fifo = true,
+	.data_tune = true,
+	.busy_check = true,
+	.stop_clk_fix = true,
+	.enhance_rx = true,
+};
+
 static const struct mtk_mmc_compatible mt6779_compat = {
 	.clk_div_bits = 12,
 	.recheck_sdio_irq = false,
@@ -694,6 +704,7 @@ static const struct mtk_mmc_compatible mt8196_compat = {
 static const struct of_device_id msdc_of_ids[] = {
 	{ .compatible = "mediatek,mt2701-mmc", .data = &mt2701_compat},
 	{ .compatible = "mediatek,mt2712-mmc", .data = &mt2712_compat},
+	{ .compatible = "mediatek,mt6739-mmc", .data = &mt6739_compat},
 	{ .compatible = "mediatek,mt6779-mmc", .data = &mt6779_compat},
 	{ .compatible = "mediatek,mt6795-mmc", .data = &mt6795_compat},
 	{ .compatible = "mediatek,mt7620-mmc", .data = &mt7620_compat},
@@ -1903,7 +1914,8 @@ static void msdc_init_hw(struct msdc_host *host)
 		writel(0, host->base + tune_reg);
 	}
 	writel(0, host->base + MSDC_IOCON);
-	sdr_set_field(host->base + MSDC_IOCON, MSDC_IOCON_DDLSEL, 0);
+	sdr_set_field(host->base + MSDC_IOCON, MSDC_IOCON_DDLSEL,
+		      host->dev_comp == &mt6739_compat);
 
 	/*
 	 * Patch bit 0 and 1 are completely rewritten, but for patch bit 2
@@ -1994,6 +2006,10 @@ static void msdc_init_hw(struct msdc_host *host)
 		pb2_val |= MSDC_PB2_SUPPORT_64G;
 
 	/* Patch Bit 1/2 setup is done: pull the trigger! */
+	/* Preserve the MT6739 vendor-tested PATCH_BIT1 setting. */
+	if (host->dev_comp == &mt6739_compat)
+		pb1_val |= BIT(6);
+
 	writel(pb1_val, host->base + MSDC_PATCH_BIT1);
 	writel(pb2_val, host->base + MSDC_PATCH_BIT2);
 	sdr_set_bits(host->base + EMMC50_CFG0, EMMC50_CFG_CFCSTS_SEL);
