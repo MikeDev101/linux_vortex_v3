@@ -29,6 +29,8 @@
 #define MT6357_CHR_TOP_CON5	0x0a92
 #define MT6357_CHR_CON0		0x0b88
 #define MT6357_CHR_CON2		0x0b8c
+#define MT6357_CHR_CON6		0x0b94
+#define MT6357_CHR_CON8		0x0b98
 #define MT6357_CHR_CON9		0x0b9a
 #define MT6357_BATON_ANA_CON0	0x0e08
 #define MT6357_TOP_RST_MISC	0x014c
@@ -44,6 +46,10 @@
 #define MT6357_CHRWDT_4S	(0U << 2)
 #define MT6357_CHRWDT_OUT	BIT(0)
 #define MT6357_BATON_UNDET	BIT(1)
+#define MT6357_USBDL_SET	BIT(2)
+#define MT6357_USBDL_RST	BIT(1)
+#define MT6357_BC11_RST		BIT(10)
+#define MT6357_BC11_BB_CTRL	BIT(9)
 
 /* Charger configuration fields verified against vendor definitions. */
 #define MT6357_CS_VTH		GENMASK(3, 0)
@@ -325,6 +331,8 @@ struct mt6357_battery {
 	bool last_online;
 	int guard_temp_limit_0p1c;
 	struct vortex_guard guard;
+	long long stall_since_sec;
+	bool stalled;
 	enum vortex_guard_trip trip;
 	enum vortex_guard_trip late_trip;
 	struct mt6357_charge_sample last_sample;
@@ -763,7 +771,7 @@ static const char *mt6357_state_name(struct mt6357_battery *bat, time64_t now_se
 		return "weak_supply";
 	switch (bat->vl_ctx.state) {
 	case MT6357_VL_CC:
-		return "charging";
+		return bat->stalled ? "stalled" : "charging";
 	case MT6357_VL_TOPOFF:
 		return "topping_off";
 	case MT6357_VL_BATFULL:
@@ -1052,6 +1060,11 @@ done:
 					bat->vl_ctx.last_term_reset_reason,
 					shadow_s.vbat_uv);
 			}
+			/* Near the voltage limit the current may fade out without a fault. */
+			bat->stalled = vortex_charge_stalled(&bat->stall_since_sec,
+				bat->hw_charge_authorized && bat->vl_ctx.state == MT6357_VL_CC &&
+				s.vbat_uv < bat->vl_last_act.target_cv_uv - 100000,
+				ichg_valid, ichg_ua, now_sec);
 			(void)mt6357_charger_apply_hw_state(bat, &bat->vl_last_act,
 							    now_sec);
 			mt6357_log_state(bat, now_sec);
@@ -1116,6 +1129,32 @@ static int mt6357_charger_disable(struct mt6357_battery *bat)
 }
 
 /*
+ * As stock: keep the charger out of its USB download mode and its own USB type detection off. Both settings were found
+ * missing after USB power had been lost, and the charger then twice stopped passing current with everything switched on.
+ * Setting them again brought the current back.
+ */
+static int mt6357_charger_leave_download_mode(struct mt6357_battery *bat)
+{
+	unsigned int con6, con8;
+	int ret;
+
+	ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON6, MT6357_USBDL_SET | MT6357_USBDL_RST, MT6357_USBDL_RST);
+	if (!ret)
+		ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON8, MT6357_BC11_RST | MT6357_BC11_BB_CTRL,
+					 MT6357_BC11_RST | MT6357_BC11_BB_CTRL);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_CON6, &con6);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_CON8, &con8);
+	if (ret)
+		return ret;
+	if ((con6 & (MT6357_USBDL_SET | MT6357_USBDL_RST)) != MT6357_USBDL_RST ||
+	    (con8 & (MT6357_BC11_RST | MT6357_BC11_BB_CTRL)) != (MT6357_BC11_RST | MT6357_BC11_BB_CTRL))
+		return -EIO;
+	return 0;
+}
+
+/*
  * Program this pass's voltage and current (temperature zone, USB budget), never above the verified 4.40 V / 450 mA,
  * and check that the overvoltage protections are still set. Caller holds charge_lock.
  */
@@ -1129,7 +1168,9 @@ static int mt6357_charger_set_limits(struct mt6357_battery *bat, const struct mt
 	if (act->target_cv_uv < 4237500 || cs < (int)MT6357_DIAG_CS_SELECTOR)
 		return -ERANGE;
 
-	ret = regmap_update_bits(bat->regmap, MT6357_CHR_TOP_CON5, MT6357_VBAT_CV_VTH, cv);
+	ret = mt6357_charger_leave_download_mode(bat);
+	if (!ret)
+		ret = regmap_update_bits(bat->regmap, MT6357_CHR_TOP_CON5, MT6357_VBAT_CV_VTH, cv);
 	if (!ret)
 		ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON0, MT6357_CS_VTH, cs);
 	if (!ret)
@@ -3025,7 +3066,7 @@ static int mt6357_battery_get_property(
 		else if (bat->vl_ctx.batfull_latched)
 			val->intval =
 				POWER_SUPPLY_STATUS_FULL;
-		else if ((charger & MT6357_CHR_EN) || bat->vl_pulse_active)
+		else if (!READ_ONCE(bat->stalled) && ((charger & MT6357_CHR_EN) || bat->vl_pulse_active))
 			val->intval =
 				POWER_SUPPLY_STATUS_CHARGING;
 		else

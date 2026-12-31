@@ -159,4 +159,23 @@ static inline enum vortex_guard_trip vortex_guard_step(struct vortex_guard *g, c
 	return VORTEX_TRIP_NONE;
 }
 
+#define VORTEX_STALL_SEC	30
+#define VORTEX_STALL_UA		50000
+
+/*
+ * Switched on, but nothing comes through the charger: not dangerous, so never a trip, but it must not be called
+ * charging. Judged by the charger's own path, because the battery can drain under load with a working charger. One second in ten
+ * without current is part of charging. *since is 0 while not charging.
+ */
+static inline int vortex_charge_stalled(long long *since, int charging, int path_valid, int path_ua, long long now)
+{
+	if (!charging) {
+		*since = 0;
+		return 0;
+	}
+	if (!*since || !path_valid || path_ua >= VORTEX_STALL_UA)
+		*since = now;
+	return now - *since >= VORTEX_STALL_SEC;
+}
+
 #endif
