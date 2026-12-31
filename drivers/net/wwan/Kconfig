@@ -16,6 +16,22 @@ config WWAN
 
 if WWAN
 
+config VORTEX_CCCI
+	tristate "Vortex V3 MT6739 CCCI modem transport"
+	depends on ARCH_MEDIATEK && OF
+	select MFD_SYSCON
+	help
+	  CCCI boot, AT and filesystem/RPC transport for the Vortex V3 modem.
+	  Autostart is off; firmware and calibration are never written here.
+	  Choose Y for native integration or M for rapid module testing.
+
+config MTK_CONN_LTE_IDC_SUPPORT
+	bool "Vortex LTE/CONSYS coexistence IPC bridge"
+	depends on VORTEX_CCCI
+	default y
+	help
+	  Enable the matching CONSYS driver's LTE coexistence message handler.
+
 config WWAN_DEBUGFS
 	bool "WWAN devices debugfs interface" if EXPERT
 	depends on DEBUG_FS
