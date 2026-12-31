@@ -67,4 +67,22 @@ static inline struct vortex_reset_verdict vortex_reset_classify(unsigned int sta
 	return v;
 }
 
+/* A crash of the boot loader itself, as its SRAM console tells it. */
+enum vortex_boot_loader_crash {
+	VORTEX_BL_CRASH_NONE = 0,
+	VORTEX_BL_CRASH_OLD,		/* copied back from a record on the eMMC: happened long ago */
+	VORTEX_BL_CRASH_NEW,		/* since the last start of this kernel */
+};
+
+#define VORTEX_BL_EXP_LK_CRASH		6
+#define VORTEX_BL_EXP_NONE		0xffffffffU	/* no valid crash type in the word */
+
+/* @marked: what this kernel wrote into the console at its last start is still there. */
+static inline enum vortex_boot_loader_crash vortex_boot_loader_crash(unsigned int exp_type, int marked)
+{
+	if (exp_type != VORTEX_BL_EXP_LK_CRASH)
+		return VORTEX_BL_CRASH_NONE;
+	return marked ? VORTEX_BL_CRASH_NEW : VORTEX_BL_CRASH_OLD;
+}
+
 #endif

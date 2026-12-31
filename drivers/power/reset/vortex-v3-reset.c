@@ -2,13 +2,21 @@
 /*
  * Vortex V3: why the phone last restarted, and the charging kill switch that outlives a forced restart.
  *
- * The boot chain cannot tell: it reports "lk_crash" on every boot, and has cleared the TOPRGU and MT6357 reset
- * status registers before Linux runs. So the kernel keeps its own record:
+ * The boot chain cannot tell: it has cleared the TOPRGU and MT6357 reset status registers before Linux runs. So the
+ * kernel keeps its own record:
  *  - one byte in the RTC domain of the MT6357 (vortex-v3-reset-state.h) says "running" from boot on and "orderly"
  *    once the charger driver has shut down with the charger off, and carries the kill switch;
  *  - a note in the reserved RAM at 0x44400000, next to ramoops, says how a forced restart came about. It can be
  *    written from a panic, where the PMIC cannot be reached safely. It only explains; the byte decides.
  * The PMIC's own long-press flag is read as well.
+ *
+ * The boot loader keeps a word in SRAM for the kind of the last crash (struct last_reboot_reason in the vendor's
+ * ram_console) and turns it into androidboot.bootreason. Its own crash handler writes 6 (lk_crash) there; it is cleared
+ * here, as the vendor kernel does. That is not enough: the boot loader once saved the whole console to the expdb
+ * partition, and copies it back at every start for as long as it differs from the live one, which only the vendor's
+ * crash daemon ends (it empties expdb). bootreason=lk_crash is then about that old crash, every time. The copy also
+ * wipes a mark that this kernel leaves at the end of the console, and a crash that really happens does not:
+ * vortex_reset/boot_loader_crash tells the two apart.
  */
 #include <linux/init.h>
 #include <linux/io.h>
@@ -28,9 +36,19 @@
 #define NOTE_PHYS	0x44400000	/* /reserved-memory/ram-console@44400000 */
 #define NOTE_MAGIC	0x56335253	/* "V3RS" */
 
-/* The preloader's copy of the TOPRGU status in SRAM (stock ram_console header). Shown for diagnosis only. */
-#define PRELOADER_PHYS	0x0010dc00
-#define PRELOADER_SIG	0x43474244
+/* The boot chain's ram_console header in SRAM (/chosen ram_console), as 32-bit words. */
+#define RAMCON_PHYS		0x0010dc00
+#define RAMCON_SIZE		0x800
+#define RAMCON_SIG		0x43474244
+#define RAMCON_HEADER_SIZE	64
+#define RAMCON_W_SIG		0
+#define RAMCON_W_OFF_PL		1	/* preloader: its copy of the TOPRGU status, shown for diagnosis only */
+#define RAMCON_W_SZ_LK		6
+#define RAMCON_W_OFF_LLK	5
+#define RAMCON_W_OFF_LINUX	11	/* fiq_step, exp_type, ... */
+#define RAMCON_EXP_MAGIC	0xaeedead0
+#define RAMCON_W_MARK		(RAMCON_SIZE / 4 - 1)	/* ours; unused by the boot chain */
+#define RAMCON_MARK		0x56334c4b
 
 #define MT6357_STRUP_CON4	0x0a1c
 #define MT6357_JUST_PWRKEY_RST	BIT(14)
@@ -58,6 +76,9 @@ static struct vortex_reset_verdict verdict;
 static enum vortex_reset_note last_note;
 static unsigned int last_state, last_strup;
 static u32 last_preloader = ~0U;
+static u32 last_exp_type = VORTEX_BL_EXP_NONE;	/* crash type the boot loader read at this boot; 0: none */
+static enum vortex_boot_loader_crash last_bl_crash;
+static const char * const bl_crash_names[] = { "none", "old_record", "new" };
 static struct reset_note __iomem *note_mem;
 
 static void write_note(enum vortex_reset_note note)
@@ -142,9 +163,9 @@ int vortex_v3_reset_ready(struct regmap *pmic)
 	ready = true;
 	write_note(VORTEX_NOTE_RUNNING);
 	(void)store_state(false);
-	pr_notice("vortex-reset: last restart: %s; charging kill switch: %s (state=0x%02x note=%d strup4=0x%04x preloader=0x%x)\n",
+	pr_notice("vortex-reset: last restart: %s; charging kill switch: %s (state=0x%02x note=%d strup4=0x%04x preloader=0x%x boot_loader_crash=%s)\n",
 		  reason_names[verdict.reason], killed ? "STILL LATCHED" : "clear",
-		  last_state, last_note, last_strup, last_preloader);
+		  last_state, last_note, last_strup, last_preloader, bl_crash_names[last_bl_crash]);
 out:
 	mutex_unlock(&state_lock);
 	return ret;
@@ -198,30 +219,58 @@ static ssize_t reason_show(struct kobject *kobj, struct kobj_attribute *attr, ch
 
 static ssize_t detail_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "reason=%s\nstate=0x%02x\nnote=%d\nstrup_con4=0x%04x\npreloader_status=0x%x\n",
-			  vortex_v3_reset_reason(), last_state, last_note, last_strup, last_preloader);
+	return sysfs_emit(buf, "reason=%s\nstate=0x%02x\nnote=%d\nstrup_con4=0x%04x\npreloader_status=0x%x\nboot_loader_exp_type=%d\n",
+			  vortex_v3_reset_reason(), last_state, last_note, last_strup, last_preloader, (int)last_exp_type);
+}
+
+static ssize_t boot_loader_crash_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n", bl_crash_names[last_bl_crash]);
 }
 
 static struct kobj_attribute reason_attr = __ATTR_RO(reason);
 static struct kobj_attribute detail_attr = __ATTR_RO(detail);
-static struct attribute *reset_attrs[] = { &reason_attr.attr, &detail_attr.attr, NULL };
+static struct kobj_attribute boot_loader_crash_attr = __ATTR_RO(boot_loader_crash);
+static struct attribute *reset_attrs[] = { &reason_attr.attr, &detail_attr.attr, &boot_loader_crash_attr.attr, NULL };
 static const struct attribute_group reset_group = { .name = "vortex_reset", .attrs = reset_attrs };
+
+/* Nothing is written unless the header is exactly what the boot loader itself insists on before it reads the word. */
+static void __init read_ram_console(void)
+{
+	u32 __iomem *rc = ioremap(RAMCON_PHYS, RAMCON_SIZE);
+	u32 off, exp;
+
+	if (!rc)
+		return;
+	if (readl(&rc[RAMCON_W_SIG]) != RAMCON_SIG || readl(&rc[RAMCON_W_OFF_PL]) != RAMCON_HEADER_SIZE)
+		goto out;
+	last_preloader = readl(&rc[RAMCON_HEADER_SIZE / 4]);
+
+	off = readl(&rc[RAMCON_W_OFF_LINUX]);
+	if (off < RAMCON_HEADER_SIZE || off > RAMCON_SIZE - 12 || (off & 3) ||
+	    off != readl(&rc[RAMCON_W_OFF_LLK]) + ALIGN(readl(&rc[RAMCON_W_SZ_LK]), 64))
+		goto out;
+	exp = readl(&rc[off / 4 + 1]);
+	if ((exp ^ RAMCON_EXP_MAGIC) < 16)
+		last_exp_type = exp ^ RAMCON_EXP_MAGIC;
+	else if (!exp)
+		last_exp_type = 0;
+	last_bl_crash = vortex_boot_loader_crash(last_exp_type, readl(&rc[RAMCON_W_MARK]) == RAMCON_MARK);
+	writel(0, &rc[off / 4]);
+	writel(0, &rc[off / 4 + 1]);
+	writel(RAMCON_MARK, &rc[RAMCON_W_MARK]);
+	if (readl(&rc[off / 4 + 1]) || readl(&rc[RAMCON_W_MARK]) != RAMCON_MARK)
+		pr_err("vortex-reset: cannot write the boot loader's console\n");
+out:
+	iounmap(rc);
+}
 
 static int __init vortex_v3_reset_init(void)
 {
-	u32 __iomem *preloader;
-
 	if (!of_machine_is_compatible("vortex,v3"))
 		return 0;
 
-	preloader = ioremap(PRELOADER_PHYS, 0x100);
-	if (preloader) {
-		u32 offset = readl(&preloader[1]);
-
-		if (readl(&preloader[0]) == PRELOADER_SIG && offset >= 0x20 && offset <= 0xfc && !(offset & 3))
-			last_preloader = readl(&preloader[offset / 4]);
-		iounmap(preloader);
-	}
+	read_ram_console();
 
 	note_mem = ioremap(NOTE_PHYS, sizeof(*note_mem));
 	if (!note_mem)
