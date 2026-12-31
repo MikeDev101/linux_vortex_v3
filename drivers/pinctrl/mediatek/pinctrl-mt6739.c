@@ -551,6 +551,19 @@ static const struct mtk_pin_field_calc mt6739_pin_drv_range[] = {
 	PIN_FIELD_BASE(150, 153, 7, 0x0010, 0x10, 0, 2),
 };
 
+/* MSDC1 CLK and CMD have separate fields; DAT0-3 share a field. */
+static const struct mtk_pin_field_calc mt6739_pin_tdsel_range[] = {
+	PIN_FIELD_BASE(71, 71, 3, 0xb0, 0x10, 8, 4),
+	PIN_FIELD_BASE(72, 72, 3, 0xb0, 0x10, 12, 4),
+	PINS_FIELD_BASE(73, 76, 3, 0xb0, 0x10, 4, 4),
+};
+
+static const struct mtk_pin_field_calc mt6739_pin_rdsel_range[] = {
+	PIN_FIELD_BASE(71, 71, 3, 0x70, 0x10, 12, 6),
+	PIN_FIELD_BASE(72, 72, 3, 0x70, 0x10, 6, 6),
+	PINS_FIELD_BASE(73, 76, 3, 0x70, 0x10, 18, 6),
+};
+
 static const struct mtk_pin_reg_calc mt6739_reg_cals[PINCTRL_PIN_REG_MAX] = {
 	[PINCTRL_PIN_REG_MODE] = MTK_RANGE(mt6739_pin_mode_range),
 	[PINCTRL_PIN_REG_DIR] = MTK_RANGE(mt6739_pin_dir_range),
@@ -561,6 +574,8 @@ static const struct mtk_pin_reg_calc mt6739_reg_cals[PINCTRL_PIN_REG_MAX] = {
 	[PINCTRL_PIN_REG_IES] = MTK_RANGE(mt6739_pin_ies_range),
 	[PINCTRL_PIN_REG_PU] = MTK_RANGE(mt6739_pin_pu_range),
 	[PINCTRL_PIN_REG_PD] = MTK_RANGE(mt6739_pin_pd_range),
+	[PINCTRL_PIN_REG_TDSEL] = MTK_RANGE(mt6739_pin_tdsel_range),
+	[PINCTRL_PIN_REG_RDSEL] = MTK_RANGE(mt6739_pin_rdsel_range),
 	[PINCTRL_PIN_REG_DRV] = MTK_RANGE(mt6739_pin_drv_range),
 	[PINCTRL_PIN_REG_PUPD] = MTK_RANGE(mt6739_pin_pupd_range),
 	[PINCTRL_PIN_REG_R0] = MTK_RANGE(mt6739_pin_r0_range),
@@ -592,7 +607,7 @@ static const struct mtk_pin_soc mt6739_data = {
 	.bias_set_combo = mtk_pinconf_bias_set_combo,
 	.bias_get_combo = mtk_pinconf_bias_get_combo,
 	.drive_set = mtk_pinconf_drive_set_raw,
-	.drive_get = mtk_pinconf_drive_set_raw,
+	.drive_get = mtk_pinconf_drive_get_raw,
 	.adv_drive_set = mtk_pinconf_adv_drive_set,
 	.adv_drive_get = mtk_pinconf_adv_drive_get,
 };
@@ -606,7 +621,7 @@ static struct platform_driver mt6739_pinctrl_driver = {
 	.driver = {
 		.name = "mt6739-pinctrl",
 		.of_match_table = mt6739_pinctrl_of_match,
-		.pm = &mtk_paris_pinctrl_pm_ops,
+		.pm = pm_sleep_ptr(&mtk_paris_pinctrl_pm_ops),
 	},
 	.probe = mtk_paris_pinctrl_probe,
 };
