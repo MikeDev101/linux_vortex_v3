@@ -35,6 +35,7 @@
 #define MT6357_CHRWDT_WR	BIT(7)
 #define MT6357_CHRWDT_TD	GENMASK(5, 2)
 #define MT6357_CHRWDT_32S	(3U << 2)
+#define MT6357_CHRWDT_4S	(0U << 2)
 #define MT6357_CHRWDT_OUT	BIT(0)
 #define MT6357_BATON_UNDET	BIT(1)
 
@@ -120,6 +121,88 @@ module_param(watchdog_test, bool, 0400);
 MODULE_PARM_DESC(watchdog_test,
 	"Test charger watchdog with charging disabled");
 
+/*
+ * Supervised charger-watchdog cutoff test.
+ *
+ * Question it answers: when CHRWDT expires while CHR_EN=1 and current is
+ * flowing, does the PMIC stop the charge by itself? Every software path that
+ * would clear CHR_EN is held off for the test window, so a fall in the
+ * charger-path current (ISENSE - BATADC across the 56 mOhm sense resistor),
+ * confirmed by the fuel-gauge battery current, while no software disable has
+ * run can only come from the hardware.
+ *
+ * Bounded: the window is 4 s; the test disables at 7 s if the watchdog has
+ * not expired, or 2 s after expiry if the current has not stopped; and it
+ * aborts on VBAT > 4.43 V, a temperature outside 0..45 C, a read error,
+ * lost authorization or any software disable. VBAT_OV, VCDT_HV and the CV
+ * loop stay armed throughout. It always ends with charging disabled and the
+ * supervised authorization revoked.
+ */
+enum mt6357_wdt_cut_result {
+	MT6357_WDT_CUT_NONE,
+	MT6357_WDT_CUT_RUNNING,
+	MT6357_WDT_CUT_PASS,
+	MT6357_WDT_CUT_FAIL_NO_EXPIRY,
+	MT6357_WDT_CUT_FAIL_CURRENT,
+	MT6357_WDT_CUT_INCONCLUSIVE,
+	MT6357_WDT_CUT_ABORTED,
+};
+
+static const char * const mt6357_wdt_cut_names[] = {
+	[MT6357_WDT_CUT_NONE] = "none",
+	[MT6357_WDT_CUT_RUNNING] = "running",
+	[MT6357_WDT_CUT_PASS] = "pass",
+	[MT6357_WDT_CUT_FAIL_NO_EXPIRY] = "fail_no_expiry",
+	[MT6357_WDT_CUT_FAIL_CURRENT] = "fail_current_after_expiry",
+	[MT6357_WDT_CUT_INCONCLUSIVE] = "inconclusive",
+	[MT6357_WDT_CUT_ABORTED] = "aborted",
+};
+
+#define MT6357_WDT_CUT_POLL_MS		100
+#define MT6357_WDT_CUT_TD_MS		4000
+/* An expiry earlier than this is not the programmed 4 s window. */
+#define MT6357_WDT_CUT_EARLY_MS		3000
+#define MT6357_WDT_CUT_DEADLINE_MS	7000
+/* After expiry, the current must fall within this time. */
+#define MT6357_WDT_CUT_HOLD_MS		2000
+/* Enough charge current that a cut moves the battery current by > 200 mA. */
+#define MT6357_WDT_CUT_MIN_START_UA	250000
+/*
+ * ISENSE - BATADC comes from two separate ADC conversions on rails that move
+ * with system load, so single readings swing by +-100 mA or more while
+ * charging (321..535 mA seen at a 450 mA setting). The cut is therefore
+ * judged on several consecutive readings, and confirmed by the fuel-gauge
+ * battery current, which is measured on its own sense resistor.
+ */
+#define MT6357_WDT_CUT_OFF_UA		60000
+#define MT6357_WDT_CUT_CONFIRM_POLLS	3
+#define MT6357_WDT_CUT_LOW_POLLS	2
+#define MT6357_WDT_CUT_FG_DROP_UA	200000
+#define MT6357_WDT_CUT_VBAT_ABORT_MV	4430
+#define MT6357_WDT_CUT_TEMP_LO_0P1C	0
+#define MT6357_WDT_CUT_TEMP_HI_0P1C	450
+#define MT6357_WDT_CUT_MIN_AUTH_SEC	10
+
+struct mt6357_wdt_cut {
+	bool active;
+	enum mt6357_wdt_cut_result result;
+	const char *reason;
+	int error;
+	ktime_t start;
+	unsigned long disables_at_start;
+	unsigned int out_ms;
+	unsigned int cut_ms;
+	int ichg_before_ua;
+	int ichg_last_before_out_ua;
+	int ichg_min_after_out_ua;
+	int fg_last_before_out_ua;
+	int fg_min_after_out_ua;
+	unsigned int low_polls;
+	int vbat_max_mv;
+	int temp_max_0p1c;
+	unsigned int polls;
+};
+
 struct mt6357_battery {
 	struct regmap *regmap;
 	struct iio_channel *batadc;
@@ -182,6 +265,13 @@ struct mt6357_battery {
 	unsigned int watchdog_phase;
 	int watchdog_test_error;
 	unsigned long watchdog_deadline;
+	/*
+	 * Counts mt6357_charger_disable() calls; the cutoff test uses it to
+	 * tell a software disable from a hardware one.
+	 */
+	unsigned long charger_disable_calls;
+	struct mt6357_wdt_cut wdt_cut;
+	struct delayed_work wdt_cut_work;
 	struct power_supply *battery;
 	struct power_supply *usb;
 };
@@ -769,7 +859,10 @@ static const struct mt6357_chr_reg_ops mt6357_kernel_reg_ops = {
  */
 static int mt6357_charger_disable(struct mt6357_battery *bat)
 {
-	int ret = mt6357_chr_hw_disable_seq(&mt6357_kernel_reg_ops, bat->regmap);
+	int ret;
+
+	bat->charger_disable_calls++;
+	ret = mt6357_chr_hw_disable_seq(&mt6357_kernel_reg_ops, bat->regmap);
 
 	if (ret)
 		bat->hw_shutdown_fault = true;
@@ -796,6 +889,13 @@ static int mt6357_charger_apply_hw_state(struct mt6357_battery *bat,
 		bat->vl_pulse_active = false;
 		return mt6357_charger_disable(bat);
 	}
+
+	/*
+	 * The cutoff test owns CHR_CON9 for its window: no kick, no re-arm,
+	 * no pulse. Any disable above still wins and ends the test.
+	 */
+	if (bat->wdt_cut.active)
+		return 0;
 
 	/* Nonblocking 1-second unloaded-VBAT pulse (CHR_CC only; never carries into TOPOFF). */
 	if (act->state != MT6357_VL_CC) {
@@ -1161,6 +1261,18 @@ static void mt6357_charge_worker(struct work_struct *work)
 
 	mutex_lock(&bat->charge_lock);
 
+	if (bat->monitoring && bat->wdt_cut.active) {
+		/*
+		 * The cutoff test is running its own 100 ms safety loop. A
+		 * policy pass now would see the expiry flag and disable in
+		 * software, hiding what the hardware does.
+		 */
+		schedule_delayed_work(&bat->charge_work,
+				      msecs_to_jiffies(1000));
+		mutex_unlock(&bat->charge_lock);
+		return;
+	}
+
 	if (bat->monitoring) {
 		bat->blockers = mt6357_evaluate_hardware(bat);
 		bat->sample_count++;
@@ -1244,7 +1356,8 @@ static irqreturn_t mt6357_charger_irq(int irq, void *data)
 		 * The watchdog-only diagnostic owns its watchdog
 		 * state machine. Do not interrupt its expiry test.
 		 */
-		if (!watchdog_test || bat->watchdog_phase >= 4) {
+		if ((!watchdog_test || bat->watchdog_phase >= 4) &&
+		    !(bat->wdt_cut.active && irq == bat->watchdog_irq)) {
 			bat->control_error =
 				mt6357_charger_disable(bat);
 
@@ -1296,6 +1409,329 @@ static int mt6357_request_charger_irqs(
 		"mt6357-charger-watchdog", bat);
 }
 
+/*
+ * Charger-path current from the sense resistor, as the vendor
+ * pmic_get_charging_current() computes it: (ISENSE - BATADC) / 56 mOhm.
+ * Resolution is about 18 mA per mV of ADC reading.
+ */
+static int mt6357_read_charger_path_ua(struct mt6357_battery *bat,
+				       int *ua, int *vbat_mv)
+{
+	int v_isense_mv, v_bat_mv, ret;
+
+	if (IS_ERR_OR_NULL(bat->isense) || IS_ERR_OR_NULL(bat->batadc))
+		return -ENODEV;
+
+	ret = iio_read_channel_processed(bat->isense, &v_isense_mv);
+	if (ret < 0)
+		return ret;
+	ret = iio_read_channel_processed(bat->batadc, &v_bat_mv);
+	if (ret < 0)
+		return ret;
+
+	*ua = (v_isense_mv - v_bat_mv) * 1000000 / 56;
+	*vbat_mv = v_bat_mv;
+	return 0;
+}
+
+/* Caller holds charge_lock. Always leaves charging disabled. */
+static void mt6357_wdt_cut_finish(struct mt6357_battery *bat,
+				  enum mt6357_wdt_cut_result result,
+				  const char *reason, int error)
+{
+	struct mt6357_wdt_cut *t = &bat->wdt_cut;
+
+	t->active = false;
+	t->result = result;
+	t->reason = reason;
+	t->error = error;
+
+	bat->supervised_auth_until_sec = 0;
+	bat->hw_charge_authorized = false;
+	bat->vl_pulse_active = false;
+	bat->control_error = mt6357_charger_disable(bat);
+	if (bat->control_error)
+		bat->blockers |= MT6357_BLOCK_HW_FAULT;
+
+	pr_info("mt6357-battery: wdt_cut: result=%s reason=%s err=%d out_ms=%u cut_ms=%u ichg_before_ua=%d ichg_last_before_out_ua=%d ichg_min_after_out_ua=%d fg_last_before_out_ua=%d fg_min_after_out_ua=%d vbat_max_mv=%d temp_max_0p1c=%d polls=%u disable_err=%d\n",
+		mt6357_wdt_cut_names[result], reason, error, t->out_ms,
+		t->cut_ms, t->ichg_before_ua, t->ichg_last_before_out_ua,
+		t->ichg_min_after_out_ua, t->fg_last_before_out_ua,
+		t->fg_min_after_out_ua, t->vbat_max_mv, t->temp_max_0p1c,
+		t->polls, bat->control_error);
+
+	if (bat->monitoring)
+		mod_delayed_work(system_wq, &bat->charge_work, 0);
+}
+
+/*
+ * Read everything one test step needs. Caller holds charge_lock.
+ * Returns 0 or a negative error; on error nothing is reported valid.
+ */
+static int mt6357_wdt_cut_sample(struct mt6357_battery *bat,
+				 unsigned int *top0, unsigned int *con1,
+				 int *ichg_ua, int *fg_ua, int *vbat_mv,
+				 int *temp_0p1c)
+{
+	int raw_temp;
+	int ret;
+
+	ret = regmap_read(bat->regmap, MT6357_CHR_TOP_CON0, top0);
+	if (ret)
+		return ret;
+	ret = regmap_read(bat->regmap, MT6357_CHR_CON1, con1);
+	if (ret)
+		return ret;
+	ret = mt6357_read_charger_path_ua(bat, ichg_ua, vbat_mv);
+	if (ret)
+		return ret;
+	ret = mt6357_read_current(bat, fg_ua);
+	if (ret)
+		return ret;
+	return mt6357_read_temperature(bat, &raw_temp, temp_0p1c);
+}
+
+static void mt6357_wdt_cut_worker(struct work_struct *work)
+{
+	struct mt6357_battery *bat = container_of(to_delayed_work(work),
+		struct mt6357_battery, wdt_cut_work);
+	struct mt6357_wdt_cut *t = &bat->wdt_cut;
+	unsigned int top0 = 0, con1 = 0, elapsed;
+	int ichg_ua = 0, fg_ua = 0, vbat_mv = 0, temp = 0;
+	bool expired, chr_en, cut;
+	int ret;
+
+	mutex_lock(&bat->charge_lock);
+	if (!t->active)
+		goto out;
+
+	elapsed = (unsigned int)ktime_ms_delta(ktime_get(), t->start);
+	t->polls++;
+
+	if (!bat->monitoring) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "monitor_stopped", -ECANCELED);
+		goto out;
+	}
+	if (!bat->hw_charge_authorized || bat->hw_shutdown_fault) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "authorization_revoked", 0);
+		goto out;
+	}
+	if (bat->charger_disable_calls != t->disables_at_start) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "software_disable_during_test", 0);
+		goto out;
+	}
+
+	ret = mt6357_wdt_cut_sample(bat, &top0, &con1, &ichg_ua, &fg_ua,
+				    &vbat_mv, &temp);
+	if (ret) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "read_error", ret);
+		goto out;
+	}
+
+	t->vbat_max_mv = max(t->vbat_max_mv, vbat_mv);
+	t->temp_max_0p1c = max(t->temp_max_0p1c, temp);
+
+	if (vbat_mv > MT6357_WDT_CUT_VBAT_ABORT_MV) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "vbat_high", 0);
+		goto out;
+	}
+	if (temp < MT6357_WDT_CUT_TEMP_LO_0P1C ||
+	    temp > MT6357_WDT_CUT_TEMP_HI_0P1C) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "temperature", 0);
+		goto out;
+	}
+
+	expired = top0 & MT6357_CHRWDT_OUT;
+	chr_en = con1 & MT6357_CHR_EN;
+
+	if (!expired) {
+		t->ichg_last_before_out_ua = ichg_ua;
+		t->fg_last_before_out_ua = fg_ua;
+		t->low_polls = ichg_ua <= MT6357_WDT_CUT_OFF_UA ?
+			       t->low_polls + 1 : 0;
+		if (!chr_en) {
+			/* Charging stopped with no expiry and no software disable. */
+			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_INCONCLUSIVE,
+					      "chr_en_cleared_before_expiry", 0);
+		} else if (t->low_polls >= MT6357_WDT_CUT_LOW_POLLS) {
+			/*
+			 * Current stopped before the watchdog expired (contact,
+			 * source or another fault). A later fall would prove
+			 * nothing about the watchdog.
+			 */
+			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_INCONCLUSIVE,
+					      "current_fell_before_expiry", 0);
+		} else if (elapsed >= MT6357_WDT_CUT_DEADLINE_MS) {
+			mt6357_wdt_cut_finish(bat,
+					      MT6357_WDT_CUT_FAIL_NO_EXPIRY,
+					      "no_expiry_flag", 0);
+		}
+		goto reschedule;
+	}
+
+	if (!t->out_ms) {
+		t->out_ms = max(elapsed, 1U);
+		t->ichg_min_after_out_ua = ichg_ua;
+		t->fg_min_after_out_ua = fg_ua;
+		t->low_polls = 0;
+	}
+	t->ichg_min_after_out_ua = min(t->ichg_min_after_out_ua, ichg_ua);
+	t->fg_min_after_out_ua = min(t->fg_min_after_out_ua, fg_ua);
+
+	/* Both sensors must agree, on consecutive readings. */
+	cut = ichg_ua <= MT6357_WDT_CUT_OFF_UA &&
+	      fg_ua <= t->fg_last_before_out_ua - MT6357_WDT_CUT_FG_DROP_UA;
+	t->low_polls = cut ? t->low_polls + 1 : 0;
+
+	if (t->low_polls >= MT6357_WDT_CUT_CONFIRM_POLLS) {
+		t->cut_ms = max(elapsed, 1U);
+		if (t->out_ms < MT6357_WDT_CUT_EARLY_MS)
+			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_INCONCLUSIVE,
+					      "expired_before_window", 0);
+		else if (t->ichg_last_before_out_ua <
+			 MT6357_WDT_CUT_MIN_START_UA)
+			/* Not flowing at full strength right before expiry. */
+			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_INCONCLUSIVE,
+					      "current_low_before_expiry", 0);
+		else
+			mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_PASS,
+					      chr_en ? "hardware_cut_chr_en_still_set" :
+						       "hardware_cut_chr_en_cleared",
+					      0);
+	} else if (elapsed - t->out_ms >= MT6357_WDT_CUT_HOLD_MS) {
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_FAIL_CURRENT,
+				      "current_after_expiry", 0);
+	}
+
+reschedule:
+	if (t->active)
+		schedule_delayed_work(&bat->wdt_cut_work,
+				      msecs_to_jiffies(MT6357_WDT_CUT_POLL_MS));
+out:
+	mutex_unlock(&bat->charge_lock);
+}
+
+/* Caller holds charge_lock. */
+static int mt6357_wdt_cut_start(struct mt6357_battery *bat)
+{
+	struct mt6357_wdt_cut *t = &bat->wdt_cut;
+	unsigned int top0, con1, con9;
+	int ichg_ua, fg_ua, vbat_mv, temp;
+	time64_t now_sec = ktime_get_boottime_seconds();
+	int ret;
+
+	if (watchdog_test || t->active)
+		return -EBUSY;
+	if (!bat->monitoring || !bat->hw_charge_authorized ||
+	    bat->hw_shutdown_fault)
+		return -EPERM;
+	if (bat->supervised_auth_until_sec <
+	    now_sec + MT6357_WDT_CUT_MIN_AUTH_SEC)
+		return -EAGAIN;
+	if (bat->vl_pulse_active ||
+	    (bat->vl_ctx.state != MT6357_VL_CC &&
+	     bat->vl_ctx.state != MT6357_VL_TOPOFF))
+		return -EAGAIN;
+
+	ret = mt6357_wdt_cut_sample(bat, &top0, &con1, &ichg_ua, &fg_ua,
+				    &vbat_mv, &temp);
+	if (ret)
+		return ret;
+	ret = regmap_read(bat->regmap, MT6357_CHR_CON9, &con9);
+	if (ret)
+		return ret;
+
+	if (!(con1 & MT6357_CHR_EN) || !(con9 & MT6357_CHRWDT_EN) ||
+	    (top0 & MT6357_CHRWDT_OUT))
+		return -EAGAIN;
+	if (ichg_ua < MT6357_WDT_CUT_MIN_START_UA ||
+	    vbat_mv > MT6357_WDT_CUT_VBAT_ABORT_MV ||
+	    temp < MT6357_WDT_CUT_TEMP_LO_0P1C ||
+	    temp > MT6357_WDT_CUT_TEMP_HI_0P1C)
+		return -EAGAIN;
+
+	/* WR loads the new TD into PCHR_DIG and restarts the timer. */
+	ret = regmap_update_bits(bat->regmap, MT6357_CHR_CON9,
+				 MT6357_CHRWDT_TD | MT6357_CHRWDT_WR,
+				 MT6357_CHRWDT_4S | MT6357_CHRWDT_WR);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_CHR_CON9, &con9);
+	if (!ret && ((con9 & MT6357_CHRWDT_TD) != MT6357_CHRWDT_4S ||
+		     !(con9 & MT6357_CHRWDT_EN)))
+		ret = -EIO;
+	if (ret) {
+		bat->control_error = mt6357_charger_disable(bat);
+		return ret;
+	}
+
+	memset(t, 0, sizeof(*t));
+	t->active = true;
+	t->result = MT6357_WDT_CUT_RUNNING;
+	t->reason = "running";
+	t->start = ktime_get();
+	t->disables_at_start = bat->charger_disable_calls;
+	t->ichg_before_ua = ichg_ua;
+	t->ichg_last_before_out_ua = ichg_ua;
+	t->fg_last_before_out_ua = fg_ua;
+	t->vbat_max_mv = vbat_mv;
+	t->temp_max_0p1c = temp;
+
+	pr_info("mt6357-battery: wdt_cut: start ichg_ua=%d fg_ua=%d vbat_mv=%d temp_0p1c=%d td_ms=%d\n",
+		ichg_ua, fg_ua, vbat_mv, temp, MT6357_WDT_CUT_TD_MS);
+
+	mod_delayed_work(system_wq, &bat->wdt_cut_work,
+			 msecs_to_jiffies(MT6357_WDT_CUT_POLL_MS));
+	return 0;
+}
+
+static ssize_t chrwdt_cutoff_test_show(struct device *dev,
+				       struct device_attribute *attr,
+				       char *buf)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	struct mt6357_wdt_cut t;
+
+	mutex_lock(&bat->charge_lock);
+	t = bat->wdt_cut;
+	mutex_unlock(&bat->charge_lock);
+
+	return sysfs_emit(buf,
+		"active=%u\nresult=%s\nreason=%s\nerror=%d\ntd_ms=%d\nout_ms=%u\ncut_ms=%u\nichg_before_ua=%d\nichg_last_before_out_ua=%d\nichg_min_after_out_ua=%d\nfg_last_before_out_ua=%d\nfg_min_after_out_ua=%d\nvbat_max_mv=%d\ntemp_max_0p1c=%d\npolls=%u\n",
+		t.active ? 1U : 0U, mt6357_wdt_cut_names[t.result],
+		t.reason ? t.reason : "none", t.error, MT6357_WDT_CUT_TD_MS,
+		t.out_ms, t.cut_ms, t.ichg_before_ua,
+		t.ichg_last_before_out_ua, t.ichg_min_after_out_ua,
+		t.fg_last_before_out_ua, t.fg_min_after_out_ua, t.vbat_max_mv, t.temp_max_0p1c,
+		t.polls);
+}
+
+static ssize_t chrwdt_cutoff_test_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	bool run;
+	int ret;
+
+	ret = kstrtobool(buf, &run);
+	if (ret || !run)
+		return -EINVAL;
+
+	mutex_lock(&bat->charge_lock);
+	ret = mt6357_wdt_cut_start(bat);
+	mutex_unlock(&bat->charge_lock);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(chrwdt_cutoff_test);
+
 static void mt6357_monitor_stop(struct mt6357_battery *bat)
 {
 	unsigned long flags;
@@ -1319,8 +1755,12 @@ static void mt6357_monitor_stop(struct mt6357_battery *bat)
 		bat->watchdog_test_error = -ECANCELED;
 		bat->watchdog_phase = 5;
 	}
+	if (bat->wdt_cut.active)
+		mt6357_wdt_cut_finish(bat, MT6357_WDT_CUT_ABORTED,
+				      "monitor_stopped", -ECANCELED);
 	mutex_unlock(&bat->charge_lock);
 
+	cancel_delayed_work_sync(&bat->wdt_cut_work);
 	cancel_delayed_work_sync(&bat->charge_work);
 
 	mutex_lock(&bat->charge_lock);
@@ -1672,7 +2112,7 @@ static ssize_t charge_supervised_auth_sec_store(
 		bat->hw_charge_authorized = false;
 		bat->vl_pulse_active = false;
 		(void)mt6357_charger_disable(bat);
-	} else if (bat->hw_shutdown_fault) {
+	} else if (bat->hw_shutdown_fault || bat->wdt_cut.active) {
 		mutex_unlock(&bat->charge_lock);
 		return -EBUSY;
 	} else {
@@ -2022,6 +2462,7 @@ static struct attribute *mt6357_battery_attrs[] = {
 	&dev_attr_charge_decision.attr,
 	&dev_attr_charger_config.attr,
 	&dev_attr_charger_hw.attr,
+	&dev_attr_chrwdt_cutoff_test.attr,
 	NULL,
 };
 
@@ -2269,6 +2710,7 @@ static int mt6357_battery_probe(struct platform_device *pdev)
 		bat->isense = NULL;
 
 
+	INIT_DELAYED_WORK(&bat->wdt_cut_work, mt6357_wdt_cut_worker);
 	INIT_DELAYED_WORK(&bat->charge_work,
 		mt6357_charge_worker);
 
