@@ -1097,4 +1097,11 @@ config FUEL_GAUGE_MM8013
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
 
+config BATTERY_MT6357
+	tristate "MediaTek MT6357 battery monitoring"
+	depends on MFD_MT6397 && IIO
+	help
+	  Enable battery and USB power supply monitoring for
+	  the MediaTek MT6357 PMIC.
+
 endif # POWER_SUPPLY
