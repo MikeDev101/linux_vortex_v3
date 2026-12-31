@@ -8,7 +8,7 @@
  *    once the charger driver has shut down with the charger off, and carries the kill switch;
  *  - a note in the reserved RAM at 0x44400000, next to ramoops, says how a forced restart came about. It can be
  *    written from a panic, where the PMIC cannot be reached safely. It only explains; the byte decides.
- * The PMIC's own long-press flag is read as well.
+ * What the boot loader leaves of the PMIC's own long-press flag is read as well (vortex_reset_long_press()).
  *
  * The boot loader keeps a word in SRAM for the kind of the last crash (struct last_reboot_reason in the vendor's
  * ram_console) and turns it into androidboot.bootreason. Its own crash handler writes 6 (lk_crash) there; it is cleared
@@ -51,8 +51,6 @@
 #define RAMCON_MARK		0x56334c4b
 
 #define MT6357_STRUP_CON4	0x0a1c
-#define MT6357_JUST_PWRKEY_RST	BIT(14)
-#define MT6357_CLR_JUST_RST	BIT(4)
 
 static const char * const reason_names[] = {
 	[VORTEX_RESET_NORMAL] = "normal",
@@ -152,13 +150,13 @@ int vortex_v3_reset_ready(struct regmap *pmic)
 		ret = regmap_read(pmic, MT6357_STRUP_CON4, &last_strup);
 	if (ret)
 		goto out;
-	/* The flag stays set until cleared; a later restart must not be taken for a long press. */
-	if (last_strup & MT6357_JUST_PWRKEY_RST) {
-		regmap_set_bits(pmic, MT6357_STRUP_CON4, MT6357_CLR_JUST_RST);
-		regmap_clear_bits(pmic, MT6357_STRUP_CON4, MT6357_CLR_JUST_RST);
-	}
+	/* Both stay set until cleared; a later restart must not be taken for a long press. */
+	if (vortex_reset_long_press(last_strup) &&
+	    (regmap_set_bits(pmic, MT6357_STRUP_CON4, VORTEX_STRUP_CLR_JUST_RST) ||
+	     regmap_clear_bits(pmic, MT6357_STRUP_CON4, VORTEX_STRUP_CLR_JUST_RST)))
+		pr_err("vortex-reset: cannot clear the long-press flag\n");
 	last_state = state;
-	verdict = vortex_reset_classify(state, last_note, !!(last_strup & MT6357_JUST_PWRKEY_RST));
+	verdict = vortex_reset_classify(state, last_note, vortex_reset_long_press(last_strup));
 	killed = verdict.killed;
 	ready = true;
 	write_note(VORTEX_NOTE_RUNNING);

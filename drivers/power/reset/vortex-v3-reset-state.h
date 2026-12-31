@@ -35,6 +35,20 @@ enum vortex_reset_note {
 	VORTEX_NOTE_RESTART,
 };
 
+/*
+ * MT6357 STRUP_CON4: the PMIC sets bit 14 when the power key was held until it reset the phone. When the boot loader
+ * finds it (LK, "Just recover from a reset"), it clears it by writing bit 4, and leaves bit 4 set. So Linux finds bit 4
+ * after a long press, and neither after any other reset.
+ */
+#define VORTEX_STRUP_JUST_PWRKEY_RST	(1U << 14)
+#define VORTEX_STRUP_CLR_JUST_RST	(1U << 4)
+#define VORTEX_STRUP_LONG_PRESS		(VORTEX_STRUP_JUST_PWRKEY_RST | VORTEX_STRUP_CLR_JUST_RST)
+
+static inline int vortex_reset_long_press(unsigned int strup_con4)
+{
+	return !!(strup_con4 & VORTEX_STRUP_LONG_PRESS);
+}
+
 struct vortex_reset_verdict {
 	enum vortex_reset_reason reason;
 	int killed;
@@ -52,18 +66,23 @@ static inline struct vortex_reset_verdict vortex_reset_classify(unsigned int sta
 	}
 	if (note == VORTEX_NOTE_PANIC)
 		v.reason = VORTEX_RESET_PANIC;
+	else if (orderly && note != VORTEX_NOTE_RUNNING)
+		/* A key held after that only reset the boot loader. */
+		v.reason = VORTEX_RESET_NORMAL;
+	else if (note == VORTEX_NOTE_RESTART)
+		v.reason = VORTEX_RESET_FORCED;
 	else if (long_press)
 		v.reason = VORTEX_RESET_LONG_PRESS;
 	else if (note == VORTEX_NOTE_RUNNING)
 		/* RAM kept, and neither a panic nor the restart path ran: the hardware reset a kernel that was gone. */
 		v.reason = VORTEX_RESET_WATCHDOG;
-	else if (orderly)
-		v.reason = VORTEX_RESET_NORMAL;
-	else if (note == VORTEX_NOTE_RESTART)
-		v.reason = VORTEX_RESET_FORCED;
 
-	/* Only a verified orderly restart clears the kill switch; a byte nobody wrote counts as killed. */
-	v.killed = v.reason != VORTEX_RESET_NORMAL && state != VORTEX_STATE_RUNNING && state != VORTEX_STATE_ORDERLY;
+	/*
+	 * Only a verified orderly restart without a long press clears the kill switch; a byte nobody wrote counts as
+	 * killed.
+	 */
+	v.killed = (v.reason != VORTEX_RESET_NORMAL || long_press) &&
+		   state != VORTEX_STATE_RUNNING && state != VORTEX_STATE_ORDERLY;
 	return v;
 }
 
