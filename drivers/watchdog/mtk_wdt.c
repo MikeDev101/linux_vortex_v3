@@ -56,6 +56,10 @@
 #define WDT_SWRST		0x14
 #define WDT_SWRST_KEY		0x1209
 
+#define MT6739_WDT_NONRST_REG2	0x24
+#define MT6739_WDT_BYPASS_PWRKEY	BIT(13)
+#define MT6739_WDT_DDR_RESERVE	BIT(7)
+
 #define WDT_SWSYSRST		0x18U
 #define WDT_SWSYS_RST_KEY	0x88000000
 
@@ -74,6 +78,7 @@ struct mtk_wdt_dev {
 	void __iomem *wdt_base;
 	spinlock_t lock; /* protects WDT_SWSYSRST reg */
 	struct reset_controller_dev rcdev;
+	bool vortex_restart;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
@@ -233,6 +238,40 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 	u32 reg;
 
 	wdt_base = mtk_wdt->wdt_base;
+
+	if (mtk_wdt->vortex_restart) {
+		u32 old_mode, old_nonrst;
+
+		writel(WDT_RST_RELOAD, wdt_base + WDT_RST);
+
+		old_nonrst = readl(wdt_base + MT6739_WDT_NONRST_REG2);
+		reg = old_nonrst | MT6739_WDT_BYPASS_PWRKEY;
+		writel(reg, wdt_base + MT6739_WDT_NONRST_REG2);
+
+		old_mode = readl(wdt_base + WDT_MODE);
+		reg = old_mode;
+		reg &= ~(WDT_MODE_IRQ_EN | WDT_MODE_AUTO_START |
+			 WDT_MODE_DUAL_EN | MT6739_WDT_DDR_RESERVE);
+		reg |= WDT_MODE_EXRST_EN | WDT_MODE_KEY;
+
+		pr_emerg("V3RESTART: mode=%08x nonrst2=%08x\n",
+			 reg, (u32)(old_nonrst | MT6739_WDT_BYPASS_PWRKEY));
+
+		writel(reg, wdt_base + WDT_MODE);
+		udelay(100);
+
+		pr_emerg("V3RESTART: triggering TOPRGU software reset\n");
+
+		writel(WDT_SWRST_KEY, wdt_base + WDT_SWRST);
+		mdelay(1000);
+
+		pr_emerg("V3RESTART: reset failed, restoring registers\n");
+
+		writel(old_nonrst, wdt_base + MT6739_WDT_NONRST_REG2);
+		writel(old_mode | WDT_MODE_KEY, wdt_base + WDT_MODE);
+
+		return 0;
+	}
 
 	/* Enable reset in order to issue a system reset instead of an IRQ */
 	reg = readl(wdt_base + WDT_MODE);
@@ -436,7 +475,15 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_init_timeout(&mtk_wdt->wdt_dev, timeout, dev);
 	watchdog_set_nowayout(&mtk_wdt->wdt_dev, nowayout);
-	watchdog_set_restart_priority(&mtk_wdt->wdt_dev, 128);
+	mtk_wdt->vortex_restart =
+		of_device_is_compatible(dev->of_node,
+					"vortex,v3-watchdog");
+
+	watchdog_set_restart_priority(&mtk_wdt->wdt_dev,
+				       mtk_wdt->vortex_restart ? 192 : 128);
+
+	if (mtk_wdt->vortex_restart)
+		dev_info(dev, "Vortex TOPRGU restart handler enabled\n");
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
