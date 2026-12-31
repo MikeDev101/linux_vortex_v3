@@ -189,6 +189,12 @@ static const struct mtk_spi_compatible mtk_ipm_compat = {
 	.ipm_design = true,
 };
 
+static const struct mtk_spi_compatible mt6739_compat = {
+	.need_pad_sel = true,
+	.must_tx = true,
+	.enhance_timing = true,
+};
+
 static const struct mtk_spi_compatible mt6765_compat = {
 	.need_pad_sel = true,
 	.must_tx = true,
@@ -249,6 +255,9 @@ static const struct of_device_id mtk_spi_of_match[] = {
 	},
 	{ .compatible = "mediatek,mt6589-spi",
 		.data = (void *)&mtk_common_compat,
+	},
+	{ .compatible = "mediatek,mt6739-spi",
+		.data = &mt6739_compat,
 	},
 	{ .compatible = "mediatek,mt6765-spi",
 		.data = (void *)&mt6765_compat,
@@ -1272,7 +1281,17 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	if (IS_ERR(mdata->spi_hclk))
 		return dev_err_probe(dev, PTR_ERR(mdata->spi_hclk), "failed to get hclk\n");
 
-	ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
+	/*
+	 * MT6739 bring-up: the provisional clock provider
+	 * has already selected the crystal in hardware.
+	 */
+	if (mdata->dev_comp == &mt6739_compat &&
+	    clk_is_match(mdata->sel_clk, mdata->parent_clk)) {
+		dev_info(dev, "Using preconfigured SPI clock parent\n");
+		ret = 0;
+	} else {
+		ret = clk_set_parent(mdata->sel_clk, mdata->parent_clk);
+	}
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to clk_set_parent\n");
 
@@ -1287,6 +1306,9 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	}
 
 	mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
+
+	dev_info(dev, "SPI source clock: %u Hz\n",
+		 mdata->spi_clk_hz);
 
 	if (mdata->dev_comp->no_need_unprepare) {
 		clk_disable(mdata->spi_clk);
