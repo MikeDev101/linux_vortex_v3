@@ -129,6 +129,13 @@ config ARM_MEDIATEK_CPUFREQ
 	help
 	  This adds the CPUFreq driver support for MediaTek SoCs.
 
+config ARM_MT6739_CPUFREQ
+	tristate "MediaTek MT6739 processor frequency and voltage"
+	depends on ARCH_MEDIATEK && REGULATOR
+	help
+	  Changes the frequency of the MT6739's processor and the voltage of
+	  its two supplies, up to 962 MHz.
+
 config ARM_MEDIATEK_CPUFREQ_HW
 	tristate "MediaTek CPUFreq HW driver"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

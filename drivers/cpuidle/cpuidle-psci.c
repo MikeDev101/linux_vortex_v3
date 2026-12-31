@@ -31,6 +31,10 @@
 #include "dt_idle_states.h"
 #include "dt_idle_genpd.h"
 
+static bool start_disabled;
+module_param(start_disabled, bool, 0444);
+MODULE_PARM_DESC(start_disabled, "states below WFI start disabled; enabled per state in sysfs");
+
 struct psci_cpuidle_data {
 	u32 *psci_states;
 	struct device *dev;
@@ -399,6 +403,10 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
 	ret = dt_init_idle_driver(drv, psci_idle_state_match, 1);
 	if (ret <= 0)
 		return ret ? : -ENODEV;
+
+	if (start_disabled)
+		for (int i = 1; i < drv->state_count; i++)
+			drv->states[i].flags |= CPUIDLE_FLAG_OFF;
 
 	/*
 	 * Initialize PSCI idle states.
