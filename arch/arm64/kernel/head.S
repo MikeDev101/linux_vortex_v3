@@ -83,7 +83,18 @@
 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
 	 */
 SYM_CODE_START(primary_entry)
+	/* Preserve original LK arguments before replacing the FDT. */
+	adr_l	x9, vortex_lk_boot_args
+	stp	x0, x1, [x9]
+	stp	x2, x3, [x9, #16]
+	dsb	sy
 	bl	record_mmu_state
+	/* LK still receives the original DT table and applies the stock overlay. */
+	adrp	x0, vortex_v3_boot_fdt
+	add	x0, x0, :lo12:vortex_v3_boot_fdt
+	mov	x1, xzr
+	mov	x2, xzr
+	mov	x3, xzr
 	bl	preserve_boot_args
 
 	adrp	x1, early_init_stack
@@ -129,6 +140,12 @@ SYM_CODE_START(primary_entry)
 	bl	__cpu_setup			// initialise processor
 	b	__primary_switch
 SYM_CODE_END(primary_entry)
+
+	.pushsection ".init.rodata","a"
+	.balign 8
+vortex_v3_boot_fdt:
+	.incbin "arch/arm64/boot/vortex-v3-arm64.dtb"
+	.popsection
 
 	__INIT
 SYM_CODE_START_LOCAL(record_mmu_state)

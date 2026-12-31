@@ -27,6 +27,7 @@
 #include <linux/proc_fs.h>
 #include <linux/memblock.h>
 #include <linux/of_fdt.h>
+#include <linux/libfdt.h>
 #include <linux/efi.h>
 #include <linux/psci.h>
 #include <linux/sched/task.h>
@@ -86,6 +87,13 @@ static struct resource mem_res[] = {
  * The recorded values of x0 .. x3 upon kernel entry.
  */
 u64 __cacheline_aligned boot_args[4];
+
+/* Initialized storage: must survive early BSS clearing. */
+u64 __aligned(L1_CACHE_BYTES) vortex_lk_boot_args[4]
+	__section(".data") = {
+		~0ULL, ~0ULL, ~0ULL, ~0ULL
+	};
+
 
 void __init smp_setup_processor_id(void)
 {
@@ -291,6 +299,50 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 
 	setup_machine_fdt(__fdt_pointer);
 
+	pr_notice("V3BOOT: original LK x0=%016llx x1=%016llx x2=%016llx x3=%016llx\n",
+		  vortex_lk_boot_args[0], vortex_lk_boot_args[1],
+		  vortex_lk_boot_args[2], vortex_lk_boot_args[3]);
+
+	if (vortex_lk_boot_args[0] >= 0x40000000ULL &&
+	    vortex_lk_boot_args[0] < 0xc0000000ULL) {
+		void *lk_fdt = early_memremap_ro(vortex_lk_boot_args[0], SZ_256K);
+
+		if (lk_fdt && fdt_check_header(lk_fdt) == 0) {
+			int node = fdt_path_offset(lk_fdt, "/chosen");
+			int len = 0;
+			const char *lk_args = node >= 0 ?
+				fdt_getprop(lk_fdt, node, "bootargs", &len) : NULL;
+			static const char * const keys[] = {
+				"androidboot.bootmode=",
+				"androidboot.bootreason=",
+				"androidboot.force_normal_boot=",
+			};
+			int ki;
+
+			for (ki = 0; lk_args && len > 0 && ki < ARRAY_SIZE(keys); ki++) {
+				const char *p = strstr(lk_args, keys[ki]);
+				const char *e;
+				size_t tlen, cur;
+
+				if (!p)
+					continue;
+				e = p;
+				while (*e && *e != ' ' && *e != '\t' && *e != '\n')
+					e++;
+				tlen = (size_t)(e - p);
+				cur = strlen(boot_command_line);
+				if (tlen > 0 && cur + 1 + tlen + 1 < COMMAND_LINE_SIZE) {
+					boot_command_line[cur] = ' ';
+					memcpy(boot_command_line + cur + 1, p, tlen);
+					boot_command_line[cur + 1 + tlen] = '\0';
+				}
+			}
+		}
+		if (lk_fdt)
+			early_memunmap(lk_fdt, SZ_256K);
+	}
+
+
 	/*
 	 * Initialise the static keys early as they may be enabled by the
 	 * cpufeature code and early parameters.
@@ -339,7 +391,8 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
 	acpi_boot_table_init();
 
 	if (acpi_disabled)
-		unflatten_device_tree();
+		/* The V3 embeds its DTB in reclaimable init memory. */
+		unflatten_and_copy_device_tree();
 
 	bootmem_init();
 

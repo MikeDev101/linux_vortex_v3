@@ -204,6 +204,23 @@ static void *__init map_fdt(phys_addr_t fdt)
 	phys_addr_t ptep = (phys_addr_t)ptes; /* We're idmapped when called */
 
 	/*
+	 * An embedded FDT may already reside within the initial kernel
+	 * identity mapping. Remapping it with finer granularity could
+	 * descend through an existing block descriptor as if it were
+	 * a page-table descriptor.
+	 */
+	if (fdt >= (phys_addr_t)__initdata_begin &&
+	    fdt < (phys_addr_t)__initdata_end &&
+	    (phys_addr_t)__initdata_end - fdt >= sizeof(struct fdt_header)) {
+		const void *blob = (const void *)fdt;
+
+		if (!fdt_check_header(blob) &&
+		    fdt_totalsize(blob) <= MAX_FDT_SIZE &&
+		    fdt_totalsize(blob) <= (phys_addr_t)__initdata_end - fdt)
+			return (void *)fdt;
+	}
+
+	/*
 	 * Map up to MAX_FDT_SIZE bytes, but avoid overlap with
 	 * the kernel image.
 	 */
