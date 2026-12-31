@@ -160,7 +160,19 @@ static const struct mfd_cell mt6328_devs[] = {
 	},
 };
 
+static const struct resource mt6357_battery_resources[] = {
+	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_CHRDET_EDGE, "chrdet-edge"),
+	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_VCDT_HV_DET, "vbus-ov"),
+	DEFINE_RES_IRQ_NAMED(MT6357_IRQ_WATCHDOG, "watchdog"),
+};
+
 static const struct mfd_cell mt6357_devs[] = {
+	{
+		.name = "mt6357-battery",
+		.num_resources = ARRAY_SIZE(mt6357_battery_resources),
+		.resources = mt6357_battery_resources,
+		.of_compatible = "mediatek,mt6357-battery",
+	},
 	{
 		.name = "mt6359-auxadc",
 		.of_compatible = "mediatek,mt6357-auxadc"
