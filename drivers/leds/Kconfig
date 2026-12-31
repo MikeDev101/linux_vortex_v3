@@ -308,6 +308,13 @@ config LEDS_MT6323
 	  This option enables support for on-chip LED drivers found on
 	  Mediatek MT6323 PMIC.
 
+config LEDS_MT6357
+	tristate "LED support for the Mediatek MT6357 PMIC current sink"
+	depends on LEDS_CLASS
+	depends on MFD_MT6397
+	help
+	  ISINK1 of the MT6357 PMIC as an LED (the Vortex V3 keypad light).
+
 config LEDS_NET48XX
 	tristate "LED Support for Soekris net48xx series Error LED"
 	depends on LEDS_CLASS
