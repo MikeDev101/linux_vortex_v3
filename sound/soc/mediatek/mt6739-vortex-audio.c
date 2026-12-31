@@ -520,6 +520,18 @@ static struct snd_soc_dai_driver mt6739_afe_dai = {
 	},
 };
 
+/*
+ * The DAC and the line output come up in the same DAPM run as the amplifier,
+ * right before it: a line output is not powered for its own sake once it leads
+ * to a speaker. Started at once, the amplifier plays the line output's way to
+ * its resting level, a pop. The other way round it is off first, and quiet by
+ * the time the line output goes. Settable for tests:
+ * /sys/module/mt6739_vortex_audio/parameters/.
+ */
+static unsigned int extamp_settle_ms = 50;
+module_param(extamp_settle_ms, uint, 0644);
+MODULE_PARM_DESC(extamp_settle_ms, "Line output settling before the amplifier starts, ms");
+
 static int vortex_extamp_event(struct snd_soc_dapm_widget *w,
 			       struct snd_kcontrol *kcontrol, int event)
 {
@@ -530,10 +542,12 @@ static int vortex_extamp_event(struct snd_soc_dapm_widget *w,
 		return 0;
 
 	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		msleep(min(extamp_settle_ms, 1000U));
 		gpiod_set_value_cansleep(aud->extamp_gpio, 1);
 		usleep_range(5000, 6000);
 	} else {
 		gpiod_set_value_cansleep(aud->extamp_gpio, 0);
+		usleep_range(1000, 2000);
 	}
 	return 0;
 }
