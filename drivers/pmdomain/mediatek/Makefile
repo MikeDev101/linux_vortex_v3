@@ -9,3 +9,4 @@ ifeq ($(CONFIG_THUMB2_KERNEL)$(CONFIG_CC_IS_CLANG),yy)
 # hooks are inserted via the -pg switch.
 CFLAGS_REMOVE_airoha-cpu-pmdomain.o += $(CC_FLAGS_FTRACE)
 endif
+obj-$(CONFIG_MT6739_GPU_POWER)		+= mt6739-gpu-power.o

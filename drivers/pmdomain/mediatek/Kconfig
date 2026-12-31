@@ -26,6 +26,15 @@ config MTK_SCPSYS_PM_DOMAINS
 	  Control Processor System (SCPSYS) has several power management related
 	  tasks in the system.
 
+config MT6739_GPU_POWER
+	tristate "MT6739 graphics chip clock and power domains"
+	depends on ARCH_MEDIATEK && COMMON_CLK && OF
+	select PM_GENERIC_DOMAINS if PM
+	select MFD_SYSCON
+	help
+	  Clock and power for the PowerVR GE8100 of the MT6739, for the
+	  powervr driver.
+
 endmenu
 
 config AIROHA_CPU_PM_DOMAIN
