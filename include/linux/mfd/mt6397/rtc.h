@@ -57,7 +57,9 @@
 #define RTC_AL_MTH_MASK        0x000f
 #define RTC_AL_YEA_MASK        0x007f
 
+#define RTC_AL_HOU             0x001c
 #define RTC_AL_DOW             0x0020
+#define RTC_AL_MTH             0x0022
 
 #define RTC_PDN1               0x002c
 #define RTC_PDN1_FAST_BOOT     BIT(13)
@@ -86,5 +88,8 @@ struct mt6397_rtc {
 
 int mt6397_rtc_vortex_read(u8 *val);
 int mt6397_rtc_vortex_write(u8 val);
+/* The saved battery level: percent (0: none) and its age in days, modulo 256. */
+int mt6397_rtc_vortex_soc_read(u8 *percent, u8 *age_days);
+int mt6397_rtc_vortex_soc_write(u8 percent);
 
 #endif /* _LINUX_MFD_MT6397_RTC_H_ */

@@ -6,6 +6,7 @@
 
 #include <linux/err.h>
 #include <linux/interrupt.h>
+#include <linux/math64.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -279,6 +280,74 @@ int mt6397_rtc_vortex_write(u8 val)
 
 	mutex_lock(&rtc->lock);
 	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_DOW, 0xff00, val << 8);
+	if (!ret)
+		ret = mtk_rtc_write_trigger(rtc);
+	mutex_unlock(&rtc->lock);
+	return ret;
+}
+
+/*
+ * The battery level over a restart, for drivers/power/supply/mt6357-battery.c: the percentage in RTC_AL_MTH[15:8],
+ * where the vendor's fuel gauge keeps it (RTC_FGSOC), and the day it was written in RTC_AL_HOU[15:8], the gauge's other
+ * byte (RTC_FG_INIT). The boot mode, recovery and fastboot flags are in RTC_PDN1/PDN2 and are not touched.
+ */
+static int vortex_rtc_day(struct mt6397_rtc *rtc, u8 *day)
+{
+	struct rtc_time tm = {};
+	int ret = mtk_rtc_read_time(rtc->rtc_dev->dev.parent, &tm);
+
+	if (ret)
+		return ret;
+	/* Only the count of days matters: 68 years keep the leap years in step and any year of the counter valid. */
+	tm.tm_year += 68;
+	ret = rtc_valid_tm(&tm);
+	if (!ret)
+		*day = div_s64(rtc_tm_to_time64(&tm), 86400) & 0xff;
+	return ret;
+}
+
+int mt6397_rtc_vortex_soc_read(u8 *percent, u8 *age_days)
+{
+	struct mt6397_rtc *rtc = smp_load_acquire(&vortex_rtc);
+	unsigned int level, stamp;
+	u8 today;
+	int ret;
+
+	if (!rtc)
+		return -EPROBE_DEFER;
+	ret = vortex_rtc_day(rtc, &today);
+	if (ret)
+		return ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_AL_MTH, &level);
+	if (!ret)
+		ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_AL_HOU, &stamp);
+	mutex_unlock(&rtc->lock);
+	if (ret)
+		return ret;
+	*percent = level >> 8;
+	*age_days = today - (stamp >> 8);
+	return 0;
+}
+
+int mt6397_rtc_vortex_soc_write(u8 percent)
+{
+	struct mt6397_rtc *rtc = smp_load_acquire(&vortex_rtc);
+	u8 today;
+	int ret;
+
+	if (!rtc)
+		return -EPROBE_DEFER;
+	ret = vortex_rtc_day(rtc, &today);
+	if (ret)
+		return ret;
+
+	mutex_lock(&rtc->lock);
+	ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_HOU, 0xff00, today << 8);
+	if (!ret)
+		ret = regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_AL_MTH, 0xff00, percent << 8);
+	/* Both bytes reach the RTC domain with this one trigger. */
 	if (!ret)
 		ret = mtk_rtc_write_trigger(rtc);
 	mutex_unlock(&rtc->lock);

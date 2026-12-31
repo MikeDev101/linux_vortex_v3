@@ -658,4 +658,55 @@ static inline int vortex_v3_soc_update(struct vortex_v3_soc_state *st,
 	return st->soc_0p1pct;
 }
 
+/*
+ * The level saved before the last restart. The first voltage reading of a boot is taken under load with the charger
+ * held off, and read 7 to 18 points low on the phone (2026-12-21), so the saved level may be well above it, but only
+ * a little below. A battery that was changed, or drained while the phone was off, falls outside and is not trusted.
+ */
+#define VORTEX_V3_SOC_SAVED_ABOVE_0P1PCT	250
+#define VORTEX_V3_SOC_SAVED_BELOW_0P1PCT	150
+#define VORTEX_V3_SOC_SAVED_MAX_DAYS		3
+#define VORTEX_V3_SOC_SAVED_MIN_UV		3500000
+/* A fresh estimate is not worth saving before it has settled, or before this long under load. */
+#define VORTEX_V3_SOC_SAVE_AFTER_MS		600000
+
+enum vortex_v3_soc_saved {
+	VORTEX_V3_SOC_SAVED_NONE = 0,	/* nothing saved, or not a percentage */
+	VORTEX_V3_SOC_SAVED_OLD,
+	VORTEX_V3_SOC_SAVED_DISAGREES,	/* the battery voltage says otherwise */
+	VORTEX_V3_SOC_SAVED_USED,
+};
+
+/* Call once, right after the first vortex_v3_soc_update(). */
+static inline enum vortex_v3_soc_saved vortex_v3_soc_restore(struct vortex_v3_soc_state *st, int vbat_uv,
+	unsigned int percent, unsigned int age_days)
+{
+	int above = (int)percent * 10 - st->comp_v_soc_0p1pct;
+
+	if (!st->initialized || percent < 1 || percent > 100)
+		return VORTEX_V3_SOC_SAVED_NONE;
+	if (age_days > VORTEX_V3_SOC_SAVED_MAX_DAYS)
+		return VORTEX_V3_SOC_SAVED_OLD;
+	if (vbat_uv < VORTEX_V3_SOC_SAVED_MIN_UV || above > VORTEX_V3_SOC_SAVED_ABOVE_0P1PCT ||
+	    above < -VORTEX_V3_SOC_SAVED_BELOW_0P1PCT)
+		return VORTEX_V3_SOC_SAVED_DISAGREES;
+
+	st->soc_0p1pct = (int)percent * 10;
+	st->car_soc_0p1pct = st->soc_0p1pct;
+	st->soc_uah = vortex_v3_soc_to_uah(st->soc_0p1pct);
+	/* No quick pull to the voltage; the slow one and the near-empty rule still apply. */
+	st->settle_ms = VORTEX_V3_SOC_SETTLE_MS;
+	return VORTEX_V3_SOC_SAVED_USED;
+}
+
+/* What to save: 1..100, or 0 (nothing) while the estimate is still finding its start value. */
+static inline unsigned int vortex_v3_soc_to_save(const struct vortex_v3_soc_state *st, long long running_ms)
+{
+	int percent = (st->soc_0p1pct + 5) / 10;
+
+	if (!st->initialized || (st->settle_ms < VORTEX_V3_SOC_SETTLE_MS && running_ms < VORTEX_V3_SOC_SAVE_AFTER_MS))
+		return 0;
+	return percent < 1 ? 1 : percent > 100 ? 100 : (unsigned int)percent;
+}
+
 #endif /* _VORTEX_V3_BATTERY_SOC_H_ */
