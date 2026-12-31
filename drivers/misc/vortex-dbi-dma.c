@@ -94,6 +94,7 @@
 #define RDMA_IRQ_MASK	(RDMA_IRQ_DONE | RDMA_IRQ_ERRORS)
 
 struct vortex_rdma_irq {
+	ktime_t start;
 	void __iomem *regs;
 	struct completion done;
 	u32 status;
@@ -307,17 +308,16 @@ static int vortex_panel_lanes(void __iomem *dbi)
 	return ret;
 }
 
-static int vortex_rdma_first_frame(struct device *dev,
+/* Send one picture; vortex_rdma_finish() must follow. */
+static int vortex_rdma_start(struct device *dev,
 				   void __iomem *rdma,
 				   void __iomem *dbi,
 				   void __iomem *mutex,
 				   dma_addr_t dma,
 				   struct vortex_rdma_irq *ctx)
 {
-	u32 global, status, irq;
-	u32 dbi_status, dbi_irq;
-	ktime_t start;
-	int ret, stop_ret;
+	u32 global, status;
+	int ret;
 
 	/* Stop the bootloader's direct-link engine. */
 	writel(0, rdma + RDMA_INTEN);
@@ -438,7 +438,7 @@ static int vortex_rdma_first_frame(struct device *dev,
 	/* Make framebuffer contents visible before starting DMA. */
 	dma_wmb();
 
-	start = ktime_get();
+	ctx->start = ktime_get();
 
 	writel(readl(rdma + RDMA_GLOBAL) | RDMA_ENABLE,
 	       rdma + RDMA_GLOBAL);
@@ -448,6 +448,20 @@ static int vortex_rdma_first_frame(struct device *dev,
 
 	/* Supply a single start-of-frame event to RDMA0. */
 	writel(1, mutex + MUTEX0_EN);
+
+	return 0;
+}
+
+/* Wait until the picture is out, then stop the engine. */
+static int vortex_rdma_finish(struct device *dev,
+			      void __iomem *rdma,
+			      void __iomem *dbi,
+			      void __iomem *mutex,
+			      struct vortex_rdma_irq *ctx)
+{
+	u32 dbi_status, dbi_irq, global, status, irq;
+	ktime_t start = ctx->start;
+	int ret, stop_ret;
 
 
 
@@ -545,6 +559,8 @@ static int vortex_rdma_first_frame(struct device *dev,
 
 struct vortex_drm {
 	struct drm_device drm;
+	struct work_struct finish;	/* waits for the picture being sent */
+	struct workqueue_struct *finish_wq;
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
 
@@ -558,8 +574,10 @@ struct vortex_drm {
 	void __iomem *mmsys;
 	void __iomem *larb;
 
-	void *scanout;
-	dma_addr_t scanout_dma;
+	/* one is being sent while the next picture goes into the other */
+	void *scanout[2];
+	dma_addr_t scanout_dma[2];
+	unsigned int back;
 
 	struct backlight_device *backlight;
 	bool panel_asleep;
@@ -678,6 +696,28 @@ static int vortex_pipe_check(
 	return 0;
 }
 
+static void vortex_finish_work(struct work_struct *work)
+{
+	struct vortex_drm *v = container_of(work, struct vortex_drm, finish);
+	int ret;
+
+	ret = vortex_rdma_finish(v->drm.dev, v->rdma, v->dbi, v->mutex, &v->irq);
+	if (ret) {
+		v->faulted = true;
+		dev_err(v->drm.dev,
+			"V3DRM: transfer failed: %d; rendering disabled\n",
+			ret);
+		return;
+	}
+
+	v->frames++;
+
+	if (v->frames == 1 || !(v->frames % 120))
+		dev_info(v->drm.dev,
+			 "V3DRM: rendered=%lu IRQs=%u\n",
+			 v->frames, v->irq.count);
+}
+
 static void vortex_flush_locked(
 	struct vortex_drm *v,
 	struct drm_framebuffer *fb)
@@ -691,24 +731,12 @@ static void vortex_flush_locked(
 	if (!fb || !v->enabled || v->faulted)
 		return;
 
-	/*
-	 * Never modify the private scanout buffer while the
-	 * hardware may still be accessing it.
-	 */
-	if (readl(v->rdma + RDMA_GLOBAL) &
-	    (RDMA_ENABLE | RDMA_SMI_BUSY)) {
-		v->faulted = true;
-		dev_err(v->drm.dev,
-			"V3DRM: RDMA unexpectedly active; rendering disabled\n");
-		return;
-	}
-
 	obj = drm_fb_dma_get_gem_obj(fb, 0);
 	if (!obj || !obj->vaddr)
 		return;
 
 	src = (const u8 *)obj->vaddr + fb->offsets[0];
-	dst = v->scanout;
+	dst = v->scanout[v->back];
 
 	if (fb->format->format == DRM_FORMAT_RGB565) {
 		for (y = 0; y < V3_HEIGHT; y++) {
@@ -742,24 +770,30 @@ static void vortex_flush_locked(
 
 	dma_wmb();
 
-	ret = vortex_rdma_first_frame(
-		v->drm.dev, v->rdma, v->dbi, v->mutex,
-		v->scanout_dma, &v->irq);
+	/* The previous picture must be out before the engine is touched. */
+	flush_work(&v->finish);
+	if (v->faulted)
+		return;
 
-	if (ret) {
+	if (readl(v->rdma + RDMA_GLOBAL) &
+	    (RDMA_ENABLE | RDMA_SMI_BUSY)) {
 		v->faulted = true;
 		dev_err(v->drm.dev,
-			"V3DRM: transfer failed: %d; rendering disabled\n",
-			ret);
+			"V3DRM: RDMA unexpectedly active; rendering disabled\n");
 		return;
 	}
 
-	v->frames++;
+	ret = vortex_rdma_start(v->drm.dev, v->rdma, v->dbi, v->mutex,
+				v->scanout_dma[v->back], &v->irq);
+	if (ret) {
+		v->faulted = true;
+		dev_err(v->drm.dev,
+			"V3DRM: start failed: %d; rendering disabled\n", ret);
+		return;
+	}
 
-	if (v->frames == 1 || !(v->frames % 120))
-		dev_info(v->drm.dev,
-			 "V3DRM: rendered=%lu IRQs=%u\n",
-			 v->frames, v->irq.count);
+	v->back ^= 1;
+	queue_work(v->finish_wq, &v->finish);
 }
 
 
@@ -791,6 +825,7 @@ static int vortex_panel_sleep(struct vortex_drm *v)
 		return 0;
 
 	backlight_disable(v->backlight);
+	flush_work(&v->finish);
 
 	if (readl(v->rdma + RDMA_GLOBAL) &
 	    (RDMA_ENABLE | RDMA_SMI_BUSY))
@@ -859,6 +894,7 @@ static void vortex_pipe_enable(
 	v->enabled = true;
 
 	vortex_flush_locked(v, plane_state->fb);
+	flush_work(&v->finish);		/* no light before the picture is there */
 
 	if (!v->faulted)
 		backlight_enable(v->backlight);
@@ -946,7 +982,7 @@ static int vortex_dbi_dma_probe(struct platform_device *pdev)
 	struct drm_device *drm;
 	void __iomem *spm;
 	u32 global, clocks;
-	int ret;
+	int i, ret;
 
 	v = devm_drm_dev_alloc(dev, &vortex_drm_driver,
 			       struct vortex_drm, drm);
@@ -1039,15 +1075,23 @@ static int vortex_dbi_dma_probe(struct platform_device *pdev)
 
 	dev_info(dev, "V3PANEL: ST7789P3 initialized by DRM driver\n");
 
-	v->scanout = dmam_alloc_coherent(
-		dev, V3_FB_SIZE, &v->scanout_dma, GFP_KERNEL);
+	for (i = 0; i < ARRAY_SIZE(v->scanout); i++) {
+		v->scanout[i] = dmam_alloc_coherent(dev, V3_FB_SIZE,
+						    &v->scanout_dma[i],
+						    GFP_KERNEL);
+		if (!v->scanout[i])
+			return -ENOMEM;
 
-	if (!v->scanout)
+		if ((u64)v->scanout_dma[i] + V3_FB_SIZE - 1 >
+		    DMA_BIT_MASK(32))
+			return -ERANGE;
+	}
+
+	INIT_WORK(&v->finish, vortex_finish_work);
+	v->finish_wq = devm_alloc_ordered_workqueue(dev, "vortex-inner",
+						    WQ_HIGHPRI);
+	if (!v->finish_wq)
 		return -ENOMEM;
-
-	if ((u64)v->scanout_dma + V3_FB_SIZE - 1 >
-	    DMA_BIT_MASK(32))
-		return -ERANGE;
 
 	v->irq.regs = v->rdma;
 	v->irq.irq = platform_get_irq(pdev, 0);
@@ -1099,12 +1143,14 @@ static int vortex_dbi_dma_probe(struct platform_device *pdev)
 
 	mutex_lock(&v->lock);
 
-	memset(v->scanout, 0, V3_FB_SIZE);
+	memset(v->scanout[0], 0, V3_FB_SIZE);
 	dma_wmb();
 
-	ret = vortex_rdma_first_frame(
-		dev, v->rdma, v->dbi, v->mutex,
-		v->scanout_dma, &v->irq);
+	ret = vortex_rdma_start(dev, v->rdma, v->dbi, v->mutex,
+				v->scanout_dma[0], &v->irq);
+	if (!ret)
+		ret = vortex_rdma_finish(dev, v->rdma, v->dbi, v->mutex,
+					 &v->irq);
 
 	if (ret) {
 		v->faulted = true;
@@ -1135,7 +1181,7 @@ static int vortex_dbi_dma_probe(struct platform_device *pdev)
 
 	dev_info(dev,
 		 "V3DRM: registered internal LCD, scanout=%pad IRQ=%d\n",
-		 &v->scanout_dma, v->irq.irq);
+		 &v->scanout_dma[0], v->irq.irq);
 
 	return 0;
 }
