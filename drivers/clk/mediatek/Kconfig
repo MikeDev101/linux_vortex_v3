@@ -12,6 +12,13 @@ config COMMON_CLK_MT6739_BRINGUP
 	  Provide essential MT6739 peripheral clocks while preserving
 	  firmware-configured system clocks.
 
+config COMMON_CLK_MT6739_CAMERA
+	tristate "Vortex V3 (MT6739) camera clocks"
+	depends on ARCH_MEDIATEK && COMMON_CLK && OF
+	help
+	  The I2C2 bus clock and the 24 MHz CAMTG sensor clock of the
+	  Vortex V3 rear camera.
+
 config COMMON_CLK_MEDIATEK
 	tristate
 	select RESET_CONTROLLER

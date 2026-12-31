@@ -80,6 +80,16 @@ config VIDEO_GC0310
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc0310.
 
+config VIDEO_C2599
+	tristate "C2599 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  Driver for the C2599 2 MP raw camera sensor of the Vortex V3
+	  phone, one CSI-2 lane.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called c2599.
+
 config VIDEO_GC05A2
 	tristate "GalaxyCore gc05a2 sensor support"
 	select V4L2_CCI_I2C
