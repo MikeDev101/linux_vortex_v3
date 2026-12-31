@@ -131,6 +131,15 @@ void mt6357_usb_set_budget(unsigned int ma, bool configured)
 }
 EXPORT_SYMBOL_GPL(mt6357_usb_set_budget);
 
+/* Set by the first sign of a USB host, cleared when USB power goes away. */
+static atomic_t mt6357_usb_host = ATOMIC_INIT(0);
+
+void mt6357_usb_host_seen(void)
+{
+	atomic_set(&mt6357_usb_host, 1);
+}
+EXPORT_SYMBOL_GPL(mt6357_usb_host_seen);
+
 /*
  * Automatic charging waits this long after boot. A kernel that keeps crashing early then never charges, and there is
  * time to switch charging off (charge_auto) on a phone that must not charge.
@@ -279,6 +288,8 @@ struct mt6357_battery {
 	u32 sampled_usb_generation;
 	unsigned long usb_generation_rejects;
 	bool sampled_usb_configured;
+	bool plain_charger;
+	long long plain_since_sec;
 	bool source_valid;
 	int candidate_selector;
 	bool config_diagnostic;
@@ -891,6 +902,19 @@ done:
 		usb_state & MT6357_USB_BUDGET_MASK;
 	bat->sampled_usb_configured =
 		!!(usb_state & MT6357_USB_CONFIGURED);
+
+	/* Without a good reading keep what is known; charging is off anyway. */
+	if (s.valid) {
+		if (!s.online)
+			atomic_set(&mt6357_usb_host, 0);
+		bat->plain_charger = mt6357_plain_charger(&bat->plain_since_sec, s.online,
+			bat->sampled_usb_configured || atomic_read(&mt6357_usb_host),
+			ktime_get_boottime_seconds());
+	}
+	if (bat->plain_charger) {
+		bat->sampled_usb_budget = MT6357_PLAIN_CHARGER_MA;
+		bat->sampled_usb_configured = true;
+	}
 
 	s.source_valid = mt6357_usb_source_eligible(
 		&s, bat->sampled_usb_budget,
@@ -2800,14 +2824,15 @@ static ssize_t charge_status_show(struct device *dev, struct device_attribute *a
 	}
 	len = sysfs_emit(buf,
 		"state=%s\nkilled=%d\nkill_stored=%d\nkill_reason=%s\nabnormal_after_kill=%s\nlast_reset=%s\n"
-		"auto=%d\nvalid=%d\nusb=%d\ncharger_on=%d\nvbat_uv=%d\ngauge_ua=%d\npath_ua=%d\ntemp_0p1c=%d\nvbus_uv=%d\n"
+		"auto=%d\nvalid=%d\nusb=%d\nsource=%s\ncharger_on=%d\nvbat_uv=%d\ngauge_ua=%d\npath_ua=%d\ntemp_0p1c=%d\nvbus_uv=%d\n"
 		"cv_selector=%u\njeita_zone=%d\ncharge_sec=%u\ntopoff_sec=%u\nfull_reason=%s\nsag_count=%lu\n"
 		"unplug_events=%lu\nwatchdog_expiries=%lu\npasses=%lu\npass_age_sec=%lld\ntemp_limit_0p1c=%d\n",
 		mt6357_state_name(bat, now_sec), vortex_v3_charge_killed(), vortex_v3_charge_kill_stored(),
 		bat->trip == VORTEX_TRIP_NONE && vortex_v3_charge_killed() ?
 			"kept_from_before_restart" : mt6357_trip_names[bat->trip],
 		mt6357_trip_names[bat->late_trip], vortex_v3_reset_reason(),
-		bat->charge_auto, s.valid, s.online, !!(con1 & MT6357_CHR_EN), s.vbat_uv, bat->last_gauge_ua,
+		bat->charge_auto, s.valid, s.online, !s.online ? "none" : bat->plain_charger ? "charger" :
+			atomic_read(&mt6357_usb_host) ? "computer" : "unknown", !!(con1 & MT6357_CHR_EN), s.vbat_uv, bat->last_gauge_ua,
 		bat->vl_last_ichg_ua, s.compensated_temp, s.vbus_uv, (unsigned int)(con5 & MT6357_VBAT_CV_VTH),
 		bat->vl_ctx.jeita_zone, bat->vl_ctx.total_charge_sec, bat->vl_ctx.topoff_sec,
 		bat->vl_ctx.batfull_reason == MT6357_VL_FULL_NORMAL_CURRENT ? "current" :

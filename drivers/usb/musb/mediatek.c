@@ -353,6 +353,10 @@ static int mtk_musb_exit(struct musb *musb)
 static void mtk_musb_set_vbus_draw(struct musb *musb,
 				  unsigned int ma)
 {
+	/* The speed is known only between a host's bus reset and the disconnect. */
+	if (ma && musb->g.speed != USB_SPEED_UNKNOWN)
+		mt6357_usb_host_seen();
+
 	/*
 	 * Small default/suspend budgets and disconnect requests
 	 * must never constitute configured charging authorization.

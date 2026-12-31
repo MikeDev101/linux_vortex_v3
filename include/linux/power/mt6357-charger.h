@@ -8,8 +8,13 @@
 
 #if IS_REACHABLE(CONFIG_BATTERY_MT6357)
 void mt6357_usb_set_budget(unsigned int ma, bool configured);
+void mt6357_usb_host_seen(void);
 #else
 static inline void mt6357_usb_set_budget(unsigned int ma, bool configured)
+{
+}
+
+static inline void mt6357_usb_host_seen(void)
 {
 }
 #endif

@@ -101,6 +101,25 @@ static inline int mt6357_usb_source_eligible(
 		s->vbus_uv <= 5500000;
 }
 
+/* A host resets the bus within a second or two of being connected; a wall charger or battery pack never does. */
+#define MT6357_PLAIN_CHARGER_SEC	15
+#define MT6357_PLAIN_CHARGER_MA		500
+
+/*
+ * Power on USB and no host for a while: a plain charger. Stock draws the same current from such a source.
+ * @since: when the wait began, 0 when there is nothing to wait for; kept by the caller.
+ */
+static inline int mt6357_plain_charger(long long *since, int online, int host_seen, long long now)
+{
+	if (!online || host_seen) {
+		*since = 0;
+		return 0;
+	}
+	if (!*since)
+		*since = now;
+	return *since && now - *since >= MT6357_PLAIN_CHARGER_SEC;
+}
+
 /*
  * MT6357 current selector table, in microamps.
  * Register encoding is the array index.
