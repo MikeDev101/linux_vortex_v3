@@ -61,8 +61,9 @@ Not here:
   come from your own phone. The start-up commands of the outer screen, a small file that driver loads as firmware, are
   left out too.
 - **The start-up files (initramfs) and the tool that packs a boot image.** They are in
-  [flip-debian-v3](https://github.com/MikeDev101/flip-debian-v3), with the interface and services. The script that joins
-  them with this kernel is not published yet.
+  [flip-debian-v3](https://github.com/MikeDev101/flip-debian-v3), with the interface and services. Its
+  [`build-boot.sh`](https://github.com/MikeDev101/flip-debian-v3/blob/main/build/targets/vortex-v3/build-boot.sh) fetches
+  this kernel and joins it with them into a boot image.
 
 ## Building
 
