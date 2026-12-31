@@ -793,3 +793,12 @@ config KEYBOARD_CYPRESS_SF
 	  module will be called cypress-sf.
 
 endif
+
+config KEYBOARD_MT6739_DIAGNOSTIC
+	tristate "MediaTek MT6739 diagnostic keypad"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select INPUT_MATRIXKMAP
+	help
+	  Read-only diagnostic driver for the MT6739 keypad controller.
+	  Reports raw hardware key indices without programming the
+	  keypad controller.
