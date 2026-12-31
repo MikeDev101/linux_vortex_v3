@@ -5,6 +5,13 @@
 menu "Clock driver for MediaTek SoC"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 
+config COMMON_CLK_MT6739_BRINGUP
+	bool "MediaTek MT6739 bring-up clocks"
+	depends on ARCH_MEDIATEK && COMMON_CLK
+	help
+	  Provide essential MT6739 peripheral clocks while preserving
+	  firmware-configured system clocks.
+
 config COMMON_CLK_MEDIATEK
 	tristate
 	select RESET_CONTROLLER
