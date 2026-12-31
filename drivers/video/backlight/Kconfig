@@ -494,6 +494,14 @@ config BACKLIGHT_LED
 	  If you have a LCD backlight adjustable by LED class driver, say Y
 	  to enable this driver.
 
+
+config BACKLIGHT_VORTEX_V3
+	tristate "Vortex V3 pulse-controlled backlight"
+	depends on GPIOLIB && OF
+	help
+	  Enable the internal LCD backlight on the Vortex V3
+	  flip phone using its GPIO pulse-count interface.
+
 endif # BACKLIGHT_CLASS_DEVICE
 
 endmenu
