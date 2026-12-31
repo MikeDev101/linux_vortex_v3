@@ -137,7 +137,7 @@ void mt6357_usb_set_budget(unsigned int ma, bool configured)
 }
 EXPORT_SYMBOL_GPL(mt6357_usb_set_budget);
 
-/* Set by the first sign of a USB host, cleared when USB power goes away. */
+/* Set by the first sign of a USB host, cleared when USB power goes away. Only names the source. */
 static atomic_t mt6357_usb_host = ATOMIC_INIT(0);
 
 void mt6357_usb_host_seen(void)
@@ -916,8 +916,7 @@ done:
 		if (!s.online)
 			atomic_set(&mt6357_usb_host, 0);
 		bat->plain_charger = mt6357_plain_charger(&bat->plain_since_sec, s.online,
-			bat->sampled_usb_configured || atomic_read(&mt6357_usb_host),
-			ktime_get_boottime_seconds());
+			bat->sampled_usb_configured, ktime_get_boottime_seconds());
 	}
 	if (bat->plain_charger) {
 		bat->sampled_usb_budget = MT6357_PLAIN_CHARGER_MA;
@@ -2872,8 +2871,8 @@ static ssize_t charge_status_show(struct device *dev, struct device_attribute *a
 		bat->trip == VORTEX_TRIP_NONE && vortex_v3_charge_killed() ?
 			"kept_from_before_restart" : mt6357_trip_names[bat->trip],
 		mt6357_trip_names[bat->late_trip], vortex_v3_reset_reason(),
-		bat->charge_auto, s.valid, s.online, !s.online ? "none" : bat->plain_charger ? "charger" :
-			atomic_read(&mt6357_usb_host) ? "computer" : "unknown", !!(con1 & MT6357_CHR_EN), s.vbat_uv, bat->last_gauge_ua,
+		bat->charge_auto, s.valid, s.online, !s.online ? "none" :
+			atomic_read(&mt6357_usb_host) ? "computer" : bat->plain_charger ? "charger" : "unknown", !!(con1 & MT6357_CHR_EN), s.vbat_uv, bat->last_gauge_ua,
 		bat->vl_last_ichg_ua, s.compensated_temp, s.vbus_uv, (unsigned int)(con5 & MT6357_VBAT_CV_VTH),
 		bat->vl_ctx.jeita_zone, bat->vl_ctx.total_charge_sec, bat->vl_ctx.topoff_sec,
 		bat->vl_ctx.batfull_reason == MT6357_VL_FULL_NORMAL_CURRENT ? "current" :

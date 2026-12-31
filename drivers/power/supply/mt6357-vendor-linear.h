@@ -232,6 +232,7 @@ static inline void mt6357_vl_step(struct mt6357_vl_ctx *ctx,
 				ctx->batfull_latched = 0;
 				ctx->batfull_reason = MT6357_VL_FULL_NONE;
 				ctx->state = MT6357_VL_CC;
+				ctx->total_charge_sec = 0;	/* a new charge */
 			} else {
 				ctx->state = MT6357_VL_BATFULL;
 			}

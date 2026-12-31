@@ -101,17 +101,19 @@ static inline int mt6357_usb_source_eligible(
 		s->vbus_uv <= 5500000;
 }
 
-/* A host resets the bus within a second or two of being connected; a wall charger or battery pack never does. */
+/* A host sets the phone up within a few seconds of a connection; a wall charger, or a computer asleep, never does. */
 #define MT6357_PLAIN_CHARGER_SEC	15
 #define MT6357_PLAIN_CHARGER_MA		500
 
 /*
- * Power on USB and no host for a while: a plain charger. Stock draws the same current from such a source.
+ * Power on USB and no host that has set the phone up, for a while: a plain charger, or a computer that went to sleep or
+ * dropped the phone and left the power on. Stock draws the same current from all of them, and waiting for the computer
+ * could last all night.
  * @since: when the wait began, 0 when there is nothing to wait for; kept by the caller.
  */
-static inline int mt6357_plain_charger(long long *since, int online, int host_seen, long long now)
+static inline int mt6357_plain_charger(long long *since, int online, int configured, long long now)
 {
-	if (!online || host_seen) {
+	if (!online || configured) {
 		*since = 0;
 		return 0;
 	}
