@@ -36,6 +36,13 @@ config SND_SOC_MT2701_WM8960
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT6739_VORTEX
+	tristate "ASoC support for MediaTek MT6739 Vortex V3 audio"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	select SND_SOC_MT6357
+	help
+	  Enable MT6739 AFE and Vortex V3 ALSA sound card support.
+
 config SND_SOC_MT6797
 	tristate "ASoC support for Mediatek MT6797 chip"
 	depends on ARCH_MEDIATEK
