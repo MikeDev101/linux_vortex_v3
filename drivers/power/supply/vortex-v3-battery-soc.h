@@ -566,6 +566,8 @@ static inline int vortex_v3_compensate_ocv_uv(int vbat_uv, int current_ua, int t
 #define VORTEX_V3_SOC_LIGHT_LOAD_UA	160000	/* awake idle draws 85..150 mA */
 #define VORTEX_V3_SOC_SETTLE_MS		120000	/* light-load time used to find the start value */
 #define VORTEX_V3_SOC_TAU_SETTLE_MS	20000
+/* Charging lifts the voltage for longer than the current flows; it finds no start value until this long after. */
+#define VORTEX_V3_SOC_REST_MS		60000
 #define VORTEX_V3_SOC_TAU_LIGHT_MS	1800000
 #define VORTEX_V3_SOC_TAU_LOAD_MS	7200000
 /* Near empty a late reading risks a brown-out: follow a falling voltage quickly. */
@@ -576,6 +578,7 @@ struct vortex_v3_soc_state {
 	int initialized;
 	int soc_uah;		/* full resolution: one second is only about 50 uAh */
 	int settle_ms;
+	int rest_ms;		/* since the battery was last charged, up to VORTEX_V3_SOC_REST_MS */
 	int soc_0p1pct;
 	int raw_v_soc_0p1pct;
 	int comp_v_soc_0p1pct;
@@ -625,6 +628,7 @@ static inline int vortex_v3_soc_update(struct vortex_v3_soc_state *st,
 
 	if (!st->initialized) {
 		st->initialized = 1;
+		st->rest_ms = VORTEX_V3_SOC_REST_MS;
 		st->soc_uah = vortex_v3_soc_to_uah(v_soc);
 		st->car_soc_0p1pct = v_soc;
 	} else {
@@ -638,7 +642,12 @@ static inline int vortex_v3_soc_update(struct vortex_v3_soc_state *st,
 		st->car_soc_0p1pct = (int)((s64)st->soc_uah * 1000 /
 					   VORTEX_V3_DESIGN_CAPACITY_UAH);
 
-		if (light && st->settle_ms < VORTEX_V3_SOC_SETTLE_MS) {
+		if (current_ua >= VORTEX_V3_SOC_LIGHT_LOAD_UA)
+			st->rest_ms = 0;
+		else if (st->rest_ms < VORTEX_V3_SOC_REST_MS)
+			st->rest_ms += dt_ms < VORTEX_V3_SOC_REST_MS ? dt_ms : VORTEX_V3_SOC_REST_MS;
+
+		if (light && st->rest_ms >= VORTEX_V3_SOC_REST_MS && st->settle_ms < VORTEX_V3_SOC_SETTLE_MS) {
 			st->settle_ms += dt_ms < VORTEX_V3_SOC_SETTLE_MS ?
 				dt_ms : VORTEX_V3_SOC_SETTLE_MS;
 			tau_ms = VORTEX_V3_SOC_TAU_SETTLE_MS;
@@ -660,51 +669,64 @@ static inline int vortex_v3_soc_update(struct vortex_v3_soc_state *st,
 
 /*
  * The level saved before the last restart. The first voltage reading of a boot is taken under load with the charger
- * held off, and read 7 to 18 points low on the phone (2026-12-21), so the saved level may be well above it, but only
- * a little below. A battery that was changed, or drained while the phone was off, falls outside and is not trusted.
+ * off, and read 7 to 18 points low on the phone (2026-12-21), so the saved level may be well above it, but only a
+ * little below. A battery that was changed, or drained while the phone was off, falls outside and is not trusted.
+ * How old the value is cannot be told: no byte next to it outlives the boot loader.
  */
 #define VORTEX_V3_SOC_SAVED_ABOVE_0P1PCT	250
 #define VORTEX_V3_SOC_SAVED_BELOW_0P1PCT	150
-#define VORTEX_V3_SOC_SAVED_MAX_DAYS		3
 #define VORTEX_V3_SOC_SAVED_MIN_UV		3500000
 /* A fresh estimate is not worth saving before it has settled, or before this long under load. */
 #define VORTEX_V3_SOC_SAVE_AFTER_MS		600000
 
 enum vortex_v3_soc_saved {
 	VORTEX_V3_SOC_SAVED_NONE = 0,	/* nothing saved, or not a percentage */
-	VORTEX_V3_SOC_SAVED_OLD,
 	VORTEX_V3_SOC_SAVED_DISAGREES,	/* the battery voltage says otherwise */
 	VORTEX_V3_SOC_SAVED_USED,
 };
 
+static inline void vortex_v3_soc_start_from(struct vortex_v3_soc_state *st, int soc_0p1pct)
+{
+	st->soc_0p1pct = soc_0p1pct;
+	st->car_soc_0p1pct = soc_0p1pct;
+	st->soc_uah = vortex_v3_soc_to_uah(soc_0p1pct);
+}
+
 /* Call once, right after the first vortex_v3_soc_update(). */
 static inline enum vortex_v3_soc_saved vortex_v3_soc_restore(struct vortex_v3_soc_state *st, int vbat_uv,
-	unsigned int percent, unsigned int age_days)
+							     unsigned int percent)
 {
 	int above = (int)percent * 10 - st->comp_v_soc_0p1pct;
 
 	if (!st->initialized || percent < 1 || percent > 100)
 		return VORTEX_V3_SOC_SAVED_NONE;
-	if (age_days > VORTEX_V3_SOC_SAVED_MAX_DAYS)
-		return VORTEX_V3_SOC_SAVED_OLD;
 	if (vbat_uv < VORTEX_V3_SOC_SAVED_MIN_UV || above > VORTEX_V3_SOC_SAVED_ABOVE_0P1PCT ||
-	    above < -VORTEX_V3_SOC_SAVED_BELOW_0P1PCT)
+	    above < -VORTEX_V3_SOC_SAVED_BELOW_0P1PCT) {
+		/* Not known which one is wrong: begin with the lower and let the voltage settle it. */
+		if (above < 0)
+			vortex_v3_soc_start_from(st, (int)percent * 10);
 		return VORTEX_V3_SOC_SAVED_DISAGREES;
+	}
 
-	st->soc_0p1pct = (int)percent * 10;
-	st->car_soc_0p1pct = st->soc_0p1pct;
-	st->soc_uah = vortex_v3_soc_to_uah(st->soc_0p1pct);
+	vortex_v3_soc_start_from(st, (int)percent * 10);
 	/* No quick pull to the voltage; the slow one and the near-empty rule still apply. */
 	st->settle_ms = VORTEX_V3_SOC_SETTLE_MS;
 	return VORTEX_V3_SOC_SAVED_USED;
 }
 
-/* What to save: 1..100, or 0 (nothing) while the estimate is still finding its start value. */
+/* May decisions rest on the level? Not while the estimate is still finding its start value. */
+static inline int vortex_v3_soc_settled(const struct vortex_v3_soc_state *st, long long running_ms)
+{
+	return st->initialized &&
+	       (st->settle_ms >= VORTEX_V3_SOC_SETTLE_MS || running_ms >= VORTEX_V3_SOC_SAVE_AFTER_MS);
+}
+
+/* What to save: 1..100, or 0 (nothing) while the level has not settled. */
 static inline unsigned int vortex_v3_soc_to_save(const struct vortex_v3_soc_state *st, long long running_ms)
 {
 	int percent = (st->soc_0p1pct + 5) / 10;
 
-	if (!st->initialized || (st->settle_ms < VORTEX_V3_SOC_SETTLE_MS && running_ms < VORTEX_V3_SOC_SAVE_AFTER_MS))
+	if (!vortex_v3_soc_settled(st, running_ms))
 		return 0;
 	return percent < 1 ? 1 : percent > 100 ? 100 : (unsigned int)percent;
 }

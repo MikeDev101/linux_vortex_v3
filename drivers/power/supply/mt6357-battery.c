@@ -269,9 +269,9 @@ struct mt6357_battery {
 	int soc_car_uah;
 	u64 soc_nter;
 	/* The level kept in the RTC over a restart, see mt6357_soc_save(). */
-	ktime_t soc_start, soc_saved_at;
+	ktime_t soc_start;
 	int soc_saved;			/* last value written, -1: none yet */
-	int soc_found, soc_found_days;	/* what the last boot left */
+	int soc_found;			/* what the last boot left */
 	enum vortex_v3_soc_saved soc_restore;
 	bool soc_save_failed;
 	struct mt6357_charge_fsm shadow_fsm;
@@ -811,25 +811,23 @@ static void mt6357_log_state(struct mt6357_battery *bat, time64_t now_sec)
 /* Start from the level of the last boot where the voltage allows it. Once, after the first estimate; holds soc_lock. */
 static void mt6357_soc_restore(struct mt6357_battery *bat, int vbat_uv)
 {
-	static const char * const verdicts[] = { "none", "too old", "voltage disagrees", "used" };
+	static const char * const verdicts[] = { "none", "voltage disagrees", "used" };
 	int first = bat->soc_state.soc_0p1pct;
-	u8 percent = 0, days = 0;
-	int ret = mt6397_rtc_vortex_soc_read(&percent, &days);
+	u8 percent = 0;
+	int ret = mt6397_rtc_vortex_soc_read(&percent);
 
 	bat->soc_start = ktime_get_boottime();
 	bat->soc_saved = -1;
 	bat->soc_found = ret ? ret : percent;
-	bat->soc_found_days = days;
 	if (!ret)
-		bat->soc_restore = vortex_v3_soc_restore(&bat->soc_state, vbat_uv, percent, days);
-	pr_notice("mt6357-battery: saved level %d%% (%d days old, read %d): %s; voltage says %d.%d%%\n",
-		  percent, days, ret, verdicts[bat->soc_restore], first / 10, first % 10);
+		bat->soc_restore = vortex_v3_soc_restore(&bat->soc_state, vbat_uv, percent);
+	pr_notice("mt6357-battery: saved level %d%% (read %d): %s; voltage says %d.%d%%, starting from %d%%\n",
+		  percent, ret, verdicts[bat->soc_restore], first / 10, first % 10, bat->soc_state.soc_0p1pct / 10);
 }
 
-/* Keep the level where the next boot finds it: on every change, and hourly so that its age stays right. */
+/* Keep the level where the next boot finds it: on every change. */
 static void mt6357_soc_save(struct mt6357_battery *bat)
 {
-	ktime_t now = ktime_get_boottime();
 	int percent, ret;
 
 	mutex_lock(&bat->soc_lock);
@@ -837,15 +835,15 @@ static void mt6357_soc_save(struct mt6357_battery *bat)
 		mutex_unlock(&bat->soc_lock);
 		return;
 	}
-	percent = vortex_v3_soc_to_save(&bat->soc_state, ktime_ms_delta(now, bat->soc_start));
+	percent = vortex_v3_soc_to_save(&bat->soc_state, ktime_ms_delta(ktime_get_boottime(), bat->soc_start));
 	mutex_unlock(&bat->soc_lock);
 
-	if (percent == bat->soc_saved && ktime_ms_delta(now, bat->soc_saved_at) < 3600 * MSEC_PER_SEC)
+	/* An unsettled level (0) leaves the old value alone: it may still be the better one. */
+	if (!percent || percent == bat->soc_saved)
 		return;
 	ret = mt6397_rtc_vortex_soc_write(percent);
 	if (!ret) {
 		bat->soc_saved = percent;
-		bat->soc_saved_at = now;
 	} else if (!bat->soc_save_failed) {
 		pr_warn("mt6357-battery: cannot save the battery level: %d\n", ret);
 	}
@@ -2369,7 +2367,7 @@ static ssize_t soc_diag_show(
 	bool valid;
 	int vbat_uv, current_ua, cic2_ua, temp_0p1c, car_uah;
 	u64 nter;
-	int usable_rem_uah;
+	int usable_rem_uah, settled;
 
 	mutex_lock(&bat->soc_lock);
 	st = bat->soc_state;
@@ -2380,6 +2378,7 @@ static ssize_t soc_diag_show(
 	temp_0p1c = bat->soc_temp_0p1c;
 	car_uah = bat->soc_car_uah;
 	nter = bat->soc_nter;
+	settled = vortex_v3_soc_settled(&st, ktime_ms_delta(ktime_get_boottime(), bat->soc_start));
 	mutex_unlock(&bat->soc_lock);
 
 	usable_rem_uah = div_s64(
@@ -2401,9 +2400,9 @@ static ssize_t soc_diag_show(
 		"reset_count=%u\n"
 		"discontinuity_count=%u\n"
 		"saved_found=%d\n"
-		"saved_days=%d\n"
 		"saved_used=%d\n"
-		"saved_now=%d\n",
+		"saved_now=%d\n"
+		"settled=%d\n",
 		valid ? 1 : 0,
 		st.raw_v_soc_0p1pct,
 		st.comp_v_soc_0p1pct,
@@ -2419,9 +2418,9 @@ static ssize_t soc_diag_show(
 		st.reset_count,
 		st.discontinuity_count,
 		bat->soc_found,
-		bat->soc_found_days,
 		bat->soc_restore == VORTEX_V3_SOC_SAVED_USED,
-		bat->soc_saved);
+		bat->soc_saved,
+		settled);
 }
 
 static DEVICE_ATTR_RO(soc_diag);
